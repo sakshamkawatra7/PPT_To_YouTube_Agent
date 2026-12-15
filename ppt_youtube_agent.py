@@ -21,7 +21,10 @@ import job_registry
 
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "config.json"
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",    # upload videos
+    "https://www.googleapis.com/auth/youtube.readonly",  # read channel name, used by --auth to confirm login
+]
 NS = {
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
     "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
@@ -563,7 +566,7 @@ def process_next(upload=False, max_workers=2):
                 job_registry.update_job_status(
                     job_id,
                     "success",
-                    output_path=Path(result["video"]),
+                    output_path=result["video"],
                 )
 
                 logging.info("Successfully processed: %s", pptx.name)
