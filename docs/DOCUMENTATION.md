@@ -749,6 +749,7 @@ that is running.
 
 ```python
 job_registry.initialize_database()
+interrupted_jobs, interrupted_uploads = job_registry.fail_interrupted_jobs()
 
 candidates = sorted(
     p for p in input_dir.glob("*.pptx")
@@ -758,11 +759,20 @@ candidates = sorted(
 
 1. Make sure `jobs.db` and its table exist. (The settings and logging are
    already set up by `process_next()`.)
-2. List every `.pptx` file directly inside `input_ppt/`, in alphabetical order.
+2. **Clean up after an interrupted run.** `fail_interrupted_jobs()` marks any
+   job still `processing`, and any upload still `pending` or `uploading`, as
+   `failed`, and a warning is logged if it finds any:
+   ```
+   Found work left by an interrupted run: marked 1 job(s) and 0 upload(s) as failed.
+   ```
+   This is safe because it runs inside the batch lock: no other batch can be
+   running, so that work must belong to a run that was stopped or crashed.
+   See the note on P3 below.
+3. List every `.pptx` file directly inside `input_ppt/`, in alphabetical order.
    Subfolders such as `processed/` aren't searched.
-3. Skip files starting with `~$`. PowerPoint creates these temporary files while
+4. Skip files starting with `~$`. PowerPoint creates these temporary files while
    a presentation is open.
-4. If nothing is found, return `"idle"`.
+5. If nothing is found, return `"idle"`.
 
 #### Stage B: Register each file, or set it aside as a duplicate
 
@@ -869,19 +879,33 @@ A job has two separate statuses:
 
 ```
 status          processing ──► success
-                           └─► failed
+                           └─► failed      (also when its run was interrupted)
 
 upload_status   not_requested ──► pending ──► uploading ──► success
-                                                       └─► failed
+                                                       └─► failed   (also when interrupted)
 ```
 
 `upload_status` stays `not_requested` when `--upload` isn't used.
 
 **Notes**
-- Every file is registered as `processing` in Stage B, before any video is made.
-  If the run is stopped (with `Ctrl+C`, a crash or the computer sleeping), those
-  jobs stay `processing`. For the next 24 hours, the same files are treated as
-  duplicates and set aside (P3).
+- **Interrupted runs are cleaned up** (fixes P3). Every file is registered as
+  `processing` in Stage B, before any video is made. If the run was stopped
+  (with `Ctrl+C`, a crash or the computer sleeping), those jobs used to stay
+  `processing`, and for the next 24 hours the same files were treated as
+  duplicates and moved to `duplicates/`. Now the next batch marks them `failed`
+  first, so a failed job no longer blocks the file, and it is processed normally.
+
+  Tested in a separate folder with its own database, with a job left
+  `processing` and its file still waiting:
+
+  | | Fix switched off | Fix switched on |
+  |---|---|---|
+  | The waiting file | Moved to `duplicates/` | Video made, moved to `processed/` |
+  | The stuck job | Still `processing` | `failed`, plus a new `success` job |
+  | An upload stuck at `uploading` | Still `uploading` | `failed` |
+
+- An upload marked `failed` this way may in fact have reached YouTube just before
+  the run stopped. Check YouTube Studio before uploading that video again.
 - **Only one batch runs at a time** (fixes P20). Before the lock was added, a
   second run that started while a batch was going (for example n8n calling every
   10 minutes during a long batch) saw the files being worked on as duplicates and
@@ -1436,7 +1460,7 @@ refer to it.
 |---|---|---|---|
 | P1 | Finished videos were recorded as failed in `jobs.db` | `process_next()` | Fixed |
 | P2 | Speaker notes were read over the wrong slide after slides were reordered (tested) | `extract_slide_scripts()`, now `get_slide_notes()` | Fixed |
-| P3 | A run that is interrupted leaves its job as `processing`, so a rerun within 24 hours is treated as a duplicate | `register_job()` | Open |
+| P3 | A run that was interrupted left its job as `processing`, so a rerun within 24 hours was treated as a duplicate | `_process_batch()`, `fail_interrupted_jobs()` | Fixed |
 | P4 | A failed upload can't be retried without making the video again | `process_next()` | Open |
 | P5 | An expired YouTube login crashes instead of opening the browser | `youtube_service()` | Open |
 | P6 | The server and n8n never upload | `server.py` | Open |

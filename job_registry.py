@@ -220,6 +220,38 @@ def update_job_status(
 
 
 
+def fail_interrupted_jobs() -> tuple[int, int]:
+    """
+    Mark work left unfinished by a run that stopped early as failed.
+
+    Call this only while holding the batch lock. Then no other batch
+    can be running, so any job still 'processing', or any upload still
+    'pending' or 'uploading', belongs to a run that was stopped or
+    crashed.
+
+    Returns:
+        (number of jobs marked failed, number of uploads marked failed)
+    """
+    with get_connection() as connection:
+        jobs = connection.execute(
+            """
+            UPDATE jobs
+            SET status = 'failed'
+            WHERE status = 'processing'
+            """
+        ).rowcount
+
+        uploads = connection.execute(
+            """
+            UPDATE jobs
+            SET upload_status = 'failed'
+            WHERE upload_status IN ('pending', 'uploading')
+            """
+        ).rowcount
+
+    return jobs, uploads
+
+
 def find_recent_failed_job(file_hash: str):
     """
     Find the most recent failed job with identical
