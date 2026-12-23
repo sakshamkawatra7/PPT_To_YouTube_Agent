@@ -337,6 +337,7 @@ try them in the browser.
 
 **`/process-next`**
 - Returns `{"status": "idle", ...}` if `input_ppt/` is empty.
+- Returns `{"status": "busy", ...}` if a batch is already running.
 - Always uses 2 workers, whatever `max_workers` says (P12).
 
 **`/upload-and-process`**
@@ -380,8 +381,9 @@ main()
 ├── authenticate()                 --auth            (5.x, to be written)
 ├── process_pptx()                 --input           (5.6)
 └── process_next()                 --process-next    (5.5)
+    ├── batch_lock()               one batch at a time (5.5a)
     ├── job_registry functions     job history       (5.x, to be written)
-    ├── process_pptx()             once per file, 2 at a time
+    ├── process_pptx()             once per file, 2 at a time, via _process_batch()
     └── upload_to_youtube()        only with --upload (5.x, to be written)
 
 process_pptx()                     makes one video   (5.6)
@@ -405,6 +407,7 @@ process_pptx()                     makes one video   (5.6)
 - 5.3 [`load_config()`](#53-load_config)
 - 5.4 [`setup_logging()`](#54-setup_logging)
 - 5.5 [`process_next()`](#55-process_next)
+- 5.5a [`batch_lock()`](#55a-batch_lock)
 - 5.6 [`process_pptx()`](#56-process_pptx)
 - 5.7 [`validate_pptx()`](#57-validate_pptx)
 - 5.8 [`extract_slide_scripts()`](#58-extract_slide_scripts)
@@ -636,8 +639,9 @@ the files and, if asked, uploads the videos.
 
 **Called by:** `main()` for `--process-next`, and the server's `/process-next`.
 
-**Calls:** `load_config()`, `setup_logging()`, `process_pptx()`,
-`upload_to_youtube()` and several `job_registry` functions.
+**Calls:** `load_config()`, `setup_logging()`, `batch_lock()`, then
+`_process_batch()`, which calls `process_pptx()`, `upload_to_youtube()` and
+several `job_registry` functions.
 
 **Input:**
 
@@ -667,15 +671,33 @@ the files and, if asked, uploads the videos.
 
 A failed file has `"status": "failed"` and an `"error"` message. A failed upload
 adds `"upload_error"`. If there are no files, it returns
-`{"status": "idle", "message": "No PowerPoint files found."}`.
+`{"status": "idle", "message": "No PowerPoint files found."}`. If another
+batch is already running, it returns
+`{"status": "busy", "message": "Another batch is already running."}`.
 
-The function works in five stages.
+**How the code is split**
+
+`process_next()` itself is short. It loads the settings, takes the batch lock
+(see 5.5a), and hands the real work to `_process_batch()`. The `_` at the start
+of the name means it's for use inside this file only.
+
+```python
+lock_path = Path(cfg["work_dir"]) / "process_next.lock"
+with batch_lock(lock_path) as acquired:
+    if not acquired:
+        logging.warning("Another batch is already running. Skipping this run.")
+        return {"status": "busy", ...}
+    return _process_batch(cfg, upload, max_workers)
+```
+
+A busy run stops before looking at any files, so it can't disturb the batch
+that is running.
+
+`_process_batch()` works in five stages.
 
 #### Stage A: Prepare and find files
 
 ```python
-cfg = load_config()
-setup_logging()
 job_registry.initialize_database()
 
 candidates = sorted(
@@ -684,7 +706,8 @@ candidates = sorted(
 )
 ```
 
-1. Load the settings, set up logging, and make sure `jobs.db` and its table exist.
+1. Make sure `jobs.db` and its table exist. (The settings and logging are
+   already set up by `process_next()`.)
 2. List every `.pptx` file directly inside `input_ppt/`, in alphabetical order.
    Subfolders such as `processed/` aren't searched.
 3. Skip files starting with `~$`. PowerPoint creates these temporary files while
@@ -809,11 +832,13 @@ upload_status   not_requested ──► pending ──► uploading ──► su
   If the run is stopped (with `Ctrl+C`, a crash or the computer sleeping), those
   jobs stay `processing`. For the next 24 hours, the same files are treated as
   duplicates and set aside (P3).
-- **Two runs at the same time can break each other.** If n8n starts a run while
-  another is still going, the second run sees the files being worked on as
-  duplicates and moves them to `duplicates/`. The first run then can't find them.
-  The server and n8n make this likely: n8n calls every 10 minutes, but a batch
-  can take longer (P20).
+- **Only one batch runs at a time** (fixes P20). Before the lock was added, a
+  second run that started while a batch was going (for example n8n calling every
+  10 minutes during a long batch) saw the files being worked on as duplicates and
+  moved them away, breaking the first run.
+- The server's `/upload-and-process` doesn't use the lock. It saves its file in
+  `input_ppt/` and works on it directly, so a batch that starts meanwhile can
+  pick up the same file (P38).
 - If anything fails **after** a video is made, such as moving the presentation,
   the `except` block marks the job `failed`, even though the video exists (P21).
 - A video whose upload failed can't be uploaded again without making the video
@@ -823,6 +848,60 @@ upload_status   not_requested ──► pending ──► uploading ──► su
 - Duplicates aren't listed in `results`, but are counted in `total`. So
   `successful + failed` can be less than `total` with no explanation (P23).
 - The YouTube link is saved in a text file, but not in `jobs.db` (P24).
+
+### 5.5a `batch_lock()`
+
+**Purpose:** makes sure only one batch runs at a time.
+
+**Called by:** `process_next()`.
+
+**Input:** `lock_path`, the lock file: `work/process_next.lock`. **Output:** used
+with `with`, it gives `True` if this run got the lock, or `False` if another
+batch holds it.
+
+```python
+with batch_lock(lock_path) as acquired:
+    ...   # the lock is held until this block ends
+```
+
+`@contextmanager` is what lets the function be used with `with`. The code before
+`yield` runs when the block starts, and the code after it runs when the block
+ends, even if an error happens inside.
+
+**Steps**
+
+1. Create the `work/` folder if needed, and open the lock file.
+2. Ask the operating system for an **exclusive, non-waiting lock** on that file:
+
+   | Platform | Call | Meaning |
+   |---|---|---|
+   | Mac, Linux | `fcntl.flock(..., LOCK_EX \| LOCK_NB)` | `LOCK_EX`: only one holder. `LOCK_NB`: don't wait, fail at once if it's taken |
+   | Windows | `msvcrt.locking(..., LK_NBLCK, 1)` | The same, by locking the file's first byte |
+
+3. If the lock is taken, the call raises `OSError`, and the function gives
+   `False`.
+4. Otherwise it gives `True`. When the `with` block ends, the lock is released
+   and the file is closed.
+
+**Why an operating-system lock, and not just "does the file exist?"**
+
+If a run crashes or is killed, it never gets to delete a lock file, so an
+"exists" check would block every later run until someone deletes the file by
+hand. An operating-system lock belongs to the open file. The system releases it
+automatically when the program ends, however it ends. The lock file itself stays
+in `work/`, but it does no harm.
+
+**Tested**
+
+| Test | Result |
+|---|---|
+| `--process-next` while another process holds the lock | Returns `busy` |
+| The same command after that process ends | Runs normally (`idle`, as `input_ppt/` was empty) |
+| The holder is killed with `kill -9`, then a new run starts | The new run gets the lock |
+| Two threads in one process, like two server requests | One gets the lock, the other gets `False` |
+| An error happens inside the `with` block | The lock is still released |
+
+The Windows branch hasn't been tested, as it can only run on Windows.
 
 ### 5.6 `process_pptx()`
 
@@ -1324,7 +1403,7 @@ refer to it.
 | P17 | `config.json` isn't checked: a misspelt setting is ignored without a warning, and a fallback value is used | `load_config()` | Open |
 | P18 | `logs/agent.log` is never cleared or rotated, so it keeps growing | `setup_logging()` | Open |
 | P19 | The log stores the Google sign-in address and its one-time code (low risk, but don't share the log) | `setup_logging()` | Open |
-| P20 | Two runs at the same time (for example n8n and a manual run) can break each other: the second moves the first run's files to `duplicates/` | `process_next()` | Open |
+| P20 | Two runs at the same time (for example n8n and a manual run) could break each other: the second moved the first run's files to `duplicates/` | `process_next()`, now `batch_lock()` | Fixed |
 | P21 | An error after the video is made, such as when moving the presentation, marks the job `failed` even though the video exists | `process_next()` | Open |
 | P22 | A presentation that is still being copied into `input_ppt/` can be picked up half finished | `process_next()` | Open |
 | P23 | Duplicates are counted in `total` but not listed in `results` | `process_next()` | Open |
@@ -1342,3 +1421,4 @@ refer to it.
 | P35 | A file name containing an apostrophe probably breaks joining the clips (not tested) | `build_video()` | Open |
 | P36 | Each subtitle shows a whole slide's text at once | `build_video()` | Open |
 | P37 | Leftover code: an unused `pptx_path` parameter and a commented-out test line | `build_video()` | Open |
+| P38 | The server's `/upload-and-process` doesn't use the batch lock, so a batch running at the same time can pick up its file from `input_ppt/` | `server.py` | Open |
