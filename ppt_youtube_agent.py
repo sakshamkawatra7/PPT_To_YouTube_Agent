@@ -1,8 +1,7 @@
 from __future__ import annotations
-import argparse, json, logging, re, shutil, subprocess, sys, time, zipfile
+import argparse, json, logging, re, shutil, subprocess, sys, time
 from pathlib import Path
 import os
-from xml.etree import ElementTree as ET
 
 import pymupdf
 import edge_tts
@@ -25,12 +24,6 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",    # upload videos
     "https://www.googleapis.com/auth/youtube.readonly",  # read channel name, used by --auth to confirm login
 ]
-NS = {
-    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
-    "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
-    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-    "rel": "http://schemas.openxmlformats.org/package/2006/relationships",
-}
 
 def load_config():
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -51,54 +44,20 @@ def setup_logging():
 def clean_text(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
-def extract_notes_from_pptx(pptx_path: Path) -> dict[int, str]:
-    """Return {slide_number: speaker_notes}. Uses PPTX relationships, not filename ordering."""
-    notes = {}
-    try:
-        with zipfile.ZipFile(pptx_path) as z:
-            names = set(z.namelist())
-            for name in names:
-                if not re.fullmatch(r"ppt/notesSlides/notesSlide\d+\.xml", name):
-                    continue
-                rel_name = name.replace("notesSlides/", "notesSlides/_rels/") + ".rels"
-                slide_number = None
-                if rel_name in names:
-                    rel_root = ET.fromstring(z.read(rel_name))
-                    for rel in rel_root.findall("rel:Relationship", NS):
-                        if rel.attrib.get("Type", "").endswith("/slide"):
-                            target = rel.attrib.get("Target", "")
-                            m = re.search(r"slide(\d+)\.xml$", target)
-                            if m:
-                                slide_number = int(m.group(1))
-                                break
-                if slide_number is None:
-                    m = re.search(r"notesSlide(\d+)\.xml$", name)
-                    slide_number = int(m.group(1)) if m else None
-                root = ET.fromstring(z.read(name))
-                chunks = []
-                for shape in root.findall(".//p:sp", NS):
-                    ph = shape.find(".//p:ph", NS)
-                    ph_type = ph.attrib.get("type", "") if ph is not None else ""
-                    if ph_type in {"sldNum", "dt", "hdr", "ftr"}:
-                        continue
-                    vals = [t.text or "" for t in shape.findall(".//a:t", NS)]
-                    txt = clean_text(" ".join(vals))
-                    if txt:
-                        chunks.append(txt)
-                # Notes XML often contains slide-image placeholders; body text is the useful content.
-                result = clean_text(" ".join(chunks))
-                if slide_number and result:
-                    notes[slide_number] = result
-    except Exception as exc:
-        logging.warning("Could not parse speaker notes (%s). Visible slide text will be used as fallback.", exc)
-    return notes
+def get_slide_notes(slide) -> str:
+    """Return the speaker notes of one slide, or "" if it has none."""
+    if not slide.has_notes_slide:
+        return ""
+    notes_frame = slide.notes_slide.notes_text_frame
+    if notes_frame is None:
+        return ""
+    return clean_text(notes_frame.text)
 
 def extract_slide_scripts(pptx_path: Path, cfg: dict) -> list[str]:
     prs = Presentation(str(pptx_path))
-    notes = extract_notes_from_pptx(pptx_path)
     scripts = []
     for idx, slide in enumerate(prs.slides, start=1):
-        script = notes.get(idx, "")
+        script = get_slide_notes(slide)
         if not script:
             bits = []
             for shape in slide.shapes:
