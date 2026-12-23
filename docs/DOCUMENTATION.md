@@ -198,7 +198,8 @@ Then send requests from a second terminal:
 |---|---|
 | `curl http://127.0.0.1:8000/health` | Checks the server is running |
 | `curl -X POST http://127.0.0.1:8000/process-next` | Same as `./run_once.sh` |
-| `curl -X POST -F "file=@path/to/file.pptx" http://127.0.0.1:8000/upload-and-process` | Sends one presentation and makes its video |
+| `curl -X POST -F "file=@path/to/file.pptx" http://127.0.0.1:8000/upload-and-process` | Sends one presentation to be made into a video. Replies at once |
+| `curl http://127.0.0.1:8000/jobs/<file name>` | Shows what happened to a presentation you sent |
 
 The server only accepts requests from your own computer (`127.0.0.1`). It has no
 password, so don't expose it to the internet.
@@ -333,7 +334,8 @@ try them in the browser.
 |---|---|---|---|
 | `GET` | `/health` | Checks the server is running | `{"status": "ok", ...}` |
 | `POST` | `/process-next` | Same as `--process-next`, never uploads | The batch result, as printed by `--process-next` |
-| `POST` | `/upload-and-process` | Receives one `.pptx` file and makes its video | `{"status": "processed", "result": {...}}` |
+| `POST` | `/upload-and-process` | Receives one `.pptx` file and queues it | `{"status": "queued", "file": "...", "status_url": "/jobs/..."}` |
+| `GET` | `/jobs/{file name}` | Shows what happened to a presentation sent to `/upload-and-process` | Its status, and the video's path once made |
 
 **`/process-next`**
 - Returns `{"status": "idle", ...}` if `input_ppt/` is empty.
@@ -345,15 +347,62 @@ try them in the browser.
   ```bash
   curl -X POST -F "file=@path/to/file.pptx" http://127.0.0.1:8000/upload-and-process
   ```
-- Rejects anything that isn't a `.pptx`, with error `400`.
-- Saves the file in `input_ppt/` with a random prefix, such as
-  `a1b2c3d4_MyFile.pptx`. The output folder gets the same prefix.
-- The request waits until the video is finished, which can take minutes.
-- It is not recorded in `jobs.db` and doesn't check for duplicates (P13).
+- **It replies at once** with `202 Accepted` and the name the file is stored
+  under, which has a random prefix:
+  ```json
+  {
+    "status": "queued",
+    "file": "a1b2c3d4_MyFile.pptx",
+    "message": "The presentation is queued. Its video will be made by the next batch.",
+    "status_url": "/jobs/a1b2c3d4_MyFile.pptx"
+  }
+  ```
+  The prefix stops two files with the same name overwriting each other. The
+  output folder gets the same prefix.
+- **The video is made by a normal batch**, which the endpoint starts in the
+  background. So uploads get the same duplicate check, `jobs.db` record and
+  worker limit as every other batch.
+- **If a batch is already running**, the background task tries again every 5
+  seconds and starts as soon as that batch ends. After 2 hours it stops trying,
+  and the file waits for the next batch. Both times can be changed with
+  `BATCH_RETRY_SECONDS` and `BATCH_MAX_WAIT_SECONDS` at the top of `server.py`.
+- **Errors, straight away:**
+  - not a `.pptx` name: `400`
+  - not a readable presentation: `400` with the reason, and the file is moved
+    to `input_ppt/failed/`
+- How the file travels:
+  ```
+  input_ppt/uploads/a1b2c3d4_MyFile.pptx    being received, checked
+        │  moved in one step, so a batch never sees it half written
+        ▼
+  input_ppt/a1b2c3d4_MyFile.pptx            queued for the next batch
+        │
+        ▼
+  input_ppt/processed/, failed/ or duplicates/
+  ```
 - Despite "upload" in its name, it doesn't upload to YouTube. "Upload" means
   sending the file to the server.
 
-If anything goes wrong, both `POST` endpoints return error `500` with the error
+**`/jobs/{file name}`**
+- Use the name returned by `/upload-and-process`, with its prefix:
+  ```bash
+  curl http://127.0.0.1:8000/jobs/a1b2c3d4_MyFile.pptx
+  ```
+- It also works for files put in `input_ppt/` by hand, using their original
+  name, once a batch has registered them.
+
+| `status` | Meaning | Extra fields |
+|---|---|---|
+| `queued` | Waiting in `input_ppt/` for a batch to start | |
+| `processing` | A batch is making its video | `job_id`, `created_at` |
+| `success` | The video is made | `video` (its path), `upload_status`, `job_id`, `created_at` |
+| `failed` | Making the video failed | `job_id`, `created_at`. The reason is only in `logs/agent.log` (P39) |
+| `duplicate` | The same presentation was processed in the last 24 hours | `duplicate_of`: that earlier job |
+| `rejected` | It wasn't a valid presentation | |
+
+- Unknown name: `404`. A name that isn't a `.pptx` file name: `400`.
+
+If a batch fails completely, `/process-next` returns error `500` with the error
 message.
 
 ---
@@ -649,6 +698,7 @@ several `job_registry` functions.
 |---|---|---|
 | `upload` | `False` | Upload the videos after making them |
 | `max_workers` | `2` | How many presentations to make into videos at the same time |
+| `log_busy` | `True` | Log a warning when another batch is already running. The server's upload task sets it to `False` |
 
 **Output:** a dictionary describing the batch, which `main()` prints:
 
@@ -836,9 +886,10 @@ upload_status   not_requested ──► pending ──► uploading ──► su
   second run that started while a batch was going (for example n8n calling every
   10 minutes during a long batch) saw the files being worked on as duplicates and
   moved them away, breaking the first run.
-- The server's `/upload-and-process` doesn't use the lock. It saves its file in
-  `input_ppt/` and works on it directly, so a batch that starts meanwhile can
-  pick up the same file (P38).
+- The server's `/upload-and-process` also goes through `process_next()`, so it
+  is covered by the lock too. It passes `log_busy=False`, because it retries
+  while a batch is running and writes its own single "waiting" message, instead
+  of a "busy" warning every 5 seconds.
 - If anything fails **after** a video is made, such as moving the presentation,
   the `except` block marks the job `failed`, even though the video exists (P21).
 - A video whose upload failed can't be uploaded again without making the video
@@ -908,8 +959,7 @@ The Windows branch hasn't been tested, as it can only run on Windows.
 **Purpose:** turns one presentation into a finished video, with subtitles and a
 thumbnail.
 
-**Called by:** `main()` for `--input`, `process_next()` once for each file, and
-the server's `/upload-and-process`.
+**Called by:** `main()` for `--input`, and `process_next()` once for each file.
 
 **Calls:** `validate_pptx()`, `extract_slide_scripts()`, `render_slides()`,
 `build_video()`.
@@ -1396,7 +1446,7 @@ refer to it.
 | P10 | The `.bat` scripts start with a stray `\` line and use a `.venv` folder instead of `.ytagent` | `*.bat` | Open |
 | P11 | `README.md` calls the server endpoint `/upload-and-publish`, but the code calls it `/upload-and-process` | `README.md` | Open |
 | P12 | The server's `/process-next` always uses 2 workers and ignores `max_workers` | `server.py` | Open |
-| P13 | `/upload-and-process` isn't recorded in `jobs.db`, doesn't check for duplicates, and only reads `config.json` when the server starts | `server.py` | Open |
+| P13 | `/upload-and-process` wasn't recorded in `jobs.db` and didn't check for duplicates. It now queues files for a normal batch. (It still reads `input_dir` from `config.json` only when the server starts) | `server.py` | Fixed |
 | P14 | If `youtube_privacy` is missing from `config.json`, videos are uploaded as **public** | `upload_to_youtube()` | Open |
 | P15 | `--no-upload` exists but is never checked | `main()` | Open |
 | P16 | When `--input` or `--auth` fails, the error isn't written to `logs/agent.log` | `main()` | Open |
@@ -1405,7 +1455,7 @@ refer to it.
 | P19 | The log stores the Google sign-in address and its one-time code (low risk, but don't share the log) | `setup_logging()` | Open |
 | P20 | Two runs at the same time (for example n8n and a manual run) could break each other: the second moved the first run's files to `duplicates/` | `process_next()`, now `batch_lock()` | Fixed |
 | P21 | An error after the video is made, such as when moving the presentation, marks the job `failed` even though the video exists | `process_next()` | Open |
-| P22 | A presentation that is still being copied into `input_ppt/` can be picked up half finished | `process_next()` | Open |
+| P22 | A presentation that is still being copied into `input_ppt/` can be picked up half finished. Fixed for server uploads, which arrive in one step; still open for files copied in by hand | `process_next()` | Partly fixed |
 | P23 | Duplicates are counted in `total` but not listed in `results` | `process_next()` | Open |
 | P24 | The YouTube link is saved in a text file, but not in `jobs.db` | `process_next()` | Open |
 | P25 | The `work/` folder is never cleaned up, so it keeps growing | `process_pptx()` | Open |
@@ -1421,4 +1471,5 @@ refer to it.
 | P35 | A file name containing an apostrophe probably breaks joining the clips (not tested) | `build_video()` | Open |
 | P36 | Each subtitle shows a whole slide's text at once | `build_video()` | Open |
 | P37 | Leftover code: an unused `pptx_path` parameter and a commented-out test line | `build_video()` | Open |
-| P38 | The server's `/upload-and-process` doesn't use the batch lock, so a batch running at the same time can pick up its file from `input_ppt/` | `server.py` | Open |
+| P38 | The server's `/upload-and-process` didn't use the batch lock, so a batch running at the same time could pick up its file | `server.py` | Fixed |
+| P39 | The reason a job failed isn't stored in `jobs.db`, so `/jobs/...` can only say `failed`. The reason is in `logs/agent.log` | `process_next()`, `job_registry.py` | Open |

@@ -273,6 +273,26 @@ def find_recent_duplicate(file_hash: str):
     return dict(job) if job else None
 
 
+def find_latest_job_by_filename(filename: str):
+    """
+    Find the most recent job for a file name, as it was when the job
+    was registered (for uploads, the name with its random prefix).
+    """
+    with get_connection() as connection:
+        job = connection.execute(
+            """
+            SELECT *
+            FROM jobs
+            WHERE filename = ?
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (filename,),
+        ).fetchone()
+
+    return dict(job) if job else None
+
+
 def update_job_stored_path(
     job_id: str,
     stored_path: Path | None,

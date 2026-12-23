@@ -467,10 +467,13 @@ def batch_lock(lock_path: Path):
         lock_file.close()
 
 
-def process_next(upload=False, max_workers=2):
+def process_next(upload=False, max_workers=2, log_busy=True):
     """
     Process every presentation waiting in input_ppt, unless another
     batch is already running.
+
+    Set log_busy=False to skip the "already running" warning, for
+    callers that retry and log their own message.
     """
     cfg = load_config()
     setup_logging()
@@ -479,9 +482,10 @@ def process_next(upload=False, max_workers=2):
 
     with batch_lock(lock_path) as acquired:
         if not acquired:
-            logging.warning(
-                "Another batch is already running. Skipping this run."
-            )
+            if log_busy:
+                logging.warning(
+                    "Another batch is already running. Skipping this run."
+                )
             return {
                 "status": "busy",
                 "message": "Another batch is already running.",
