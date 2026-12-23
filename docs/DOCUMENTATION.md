@@ -1,0 +1,1344 @@
+# PPT to YouTube Agent: Documentation
+
+This guide explains the project to someone who has never seen it: what it does,
+how to set it up, how to run it, and how the code works.
+
+## Contents
+
+1. [What the application does](#1-what-the-application-does)
+2. [Setup](#2-setup)
+3. [Starting the application](#3-starting-the-application)
+4. [Parameters](#4-parameters): command options, `config.json` settings, server endpoints
+5. [Code walkthrough](#5-code-walkthrough): every function, in the order it runs *(in progress)*
+6. Data and folders: `jobs.db` and where files go *(to be written)*
+7. [Known problems and improvements](#7-known-problems-and-improvements)
+
+---
+
+## 1. What the application does
+
+You give it a PowerPoint file (`.pptx`). It makes a narrated video from it and,
+if you ask, uploads that video to YouTube.
+
+```
+PowerPoint file
+   │
+   ├─► text to speak for each slide (speaker notes, or the slide's own text)
+   │      └─► spoken audio, one MP3 per slide
+   │
+   ├─► a picture of each slide
+   │
+   └─► audio + pictures joined into one MP4 video
+          └─► (optional) uploaded to your YouTube channel
+```
+
+Everything runs on your own computer except two online services:
+
+| Service | Used for | Cost |
+|---|---|---|
+| Microsoft Edge text-to-speech (`edge-tts`) | Turning text into speech | Free, needs internet, no account |
+| YouTube Data API | Uploading videos | Free, with a daily limit (about 6 uploads a day) |
+
+### Main files
+
+| File | What it is |
+|---|---|
+| `ppt_youtube_agent.py` | The application: all video-making and upload code |
+| `job_registry.py` | Keeps a history of every run in a small database, `jobs.db` |
+| `server.py` | A local web server that lets other tools start the application |
+| `config.json` | Settings: voice, video size, YouTube privacy and so on |
+| `n8n_workflow.json` | An optional n8n automation that calls the server every 10 minutes |
+| `*.sh` | Shortcut scripts for Mac and Linux |
+| `*.bat` | Shortcut scripts for Windows |
+| `credentials.json` | Identifies the app to Google. Private, never commit it |
+| `token.json` | Your saved YouTube login. Private, never commit it |
+
+---
+
+## 2. Setup
+
+These steps are for a Mac. Windows steps are in the project `README.md`.
+
+### 2.1 Install the tools
+
+| Tool | Why it's needed | Install |
+|---|---|---|
+| Python 3.11 or newer | Runs the application (tested with 3.13) | https://www.python.org/downloads/ |
+| LibreOffice | Turns the PowerPoint into a PDF | `brew install --cask libreoffice` |
+| FFmpeg | Builds the video | `brew install ffmpeg` |
+
+Check they work:
+
+```bash
+python3 --version
+ffmpeg -version
+soffice --version
+```
+
+### 2.2 Create the Python environment
+
+Run this from the project folder. It creates a private Python environment called
+`.ytagent` and installs the packages the project needs.
+
+```bash
+python3 -m venv .ytagent
+source .ytagent/bin/activate
+pip install -r requirements.txt
+chmod +x *.sh
+```
+
+`chmod +x` lets you run the shortcut scripts, such as `./run_once.sh`.
+
+### 2.3 Connect a YouTube channel
+
+This is only needed for uploading. You can make videos without it.
+
+**In Google Cloud** (https://console.cloud.google.com/), signed in with any Google account:
+
+1. Create a new project. Billing is not needed.
+2. Turn on **YouTube Data API v3** for that project.
+3. Set up the **OAuth consent screen**: choose **External**, then add the Gmail
+   address that owns your YouTube channel under **Test users**.
+4. Create an **OAuth client** of type **Desktop app**, download its JSON file,
+   rename it to `credentials.json` and put it in the project folder.
+
+**On your computer:**
+
+```bash
+./authenticate_youtube.sh
+```
+
+A browser opens. Choose the channel's Google account, click past the "Google
+hasn't verified this app" warning (**Advanced → Go to ...**) and allow both
+permissions. The terminal then shows your channel:
+
+```
+Authenticated YouTube channel: <channel name> (UC...)
+```
+
+Your login is saved in `token.json`.
+
+**The login expires every 7 days** while the Google app is in Testing mode. When
+an upload fails with `invalid_grant`, log in again:
+
+```bash
+rm token.json
+./authenticate_youtube.sh
+```
+
+Delete `token.json` first. With an expired file present, the script crashes
+instead of opening the browser (see problem P5).
+
+---
+
+## 3. Starting the application
+
+There are two ways in:
+
+- **Terminal:** you run a command, it does the work and stops. Every terminal
+  command goes through the function `main()` in `ppt_youtube_agent.py`.
+- **Server:** you start it once and it keeps running, waiting for requests. It
+  starts in `server.py`.
+
+Both use the same functions to make the video.
+
+### 3.1 All the ways to start it
+
+Run every command from the project folder.
+
+| Purpose | Command | Stops by itself? | Uploads? |
+|---|---|---|---|
+| Make videos for every file in `input_ppt/` | `./run_once.sh` | Yes | No |
+| Make videos and upload them | `.ytagent/bin/python ppt_youtube_agent.py --process-next --upload` | Yes | Yes |
+| Make one video from any file | `.ytagent/bin/python ppt_youtube_agent.py --input "path/to/file.pptx"` | Yes | No |
+| Log in to YouTube | `./authenticate_youtube.sh` | Yes | No |
+| Start the server | `./start_agent.sh` | No, press `Ctrl+C` | No |
+| Automate with n8n | Import `n8n_workflow.json` into n8n | No | No |
+
+The shortcut scripts are thin wrappers. `./run_once.sh` goes to the project
+folder, activates `.ytagent` and runs:
+
+```bash
+python ppt_youtube_agent.py --process-next
+```
+
+### 3.2 A first run
+
+1. Copy a presentation into the input folder:
+   ```bash
+   cp ppts/Renewable_Energy_Basics_Test.pptx input_ppt/
+   ```
+2. Make the video:
+   ```bash
+   ./run_once.sh
+   ```
+3. The last log lines should be:
+   ```
+   Video created: .../output_videos/Renewable_Energy_Basics_Test/Renewable_Energy_Basics_Test.mp4
+   Successfully processed: Renewable_Energy_Basics_Test.pptx
+   Batch completed. Successful: 1, Failed: 0
+   ```
+4. The video is in `output_videos/<presentation name>/`, and the presentation has
+   moved to `input_ppt/processed/`.
+
+The same presentation can't be processed again for 24 hours. The application
+treats it as a duplicate and moves it to `input_ppt/duplicates/`.
+
+### 3.3 Using the server
+
+Start it in one terminal:
+
+```bash
+./start_agent.sh
+```
+
+Then send requests from a second terminal:
+
+| Request | What it does |
+|---|---|
+| `curl http://127.0.0.1:8000/health` | Checks the server is running |
+| `curl -X POST http://127.0.0.1:8000/process-next` | Same as `./run_once.sh` |
+| `curl -X POST -F "file=@path/to/file.pptx" http://127.0.0.1:8000/upload-and-process` | Sends one presentation and makes its video |
+
+The server only accepts requests from your own computer (`127.0.0.1`). It has no
+password, so don't expose it to the internet.
+
+### 3.4 Using n8n (optional)
+
+n8n is an automation tool. The included workflow sends `POST /process-next` to
+the server every 10 minutes, so any presentation you drop into `input_ppt/` is
+turned into a video automatically.
+
+1. Start the server: `./start_agent.sh`
+2. Start n8n and open http://localhost:5678
+3. Import `n8n_workflow.json`, then activate the workflow.
+
+n8n must run on the same computer as the server.
+
+---
+
+## 4. Parameters
+
+There are three places to control the application:
+
+- **Command options:** typed after `ppt_youtube_agent.py`. They choose *what* to do.
+- **`config.json`:** settings that apply to every run, such as the voice and
+  YouTube privacy.
+- **Server endpoints:** the addresses the server answers on.
+
+### 4.1 Command options
+
+```bash
+.ytagent/bin/python ppt_youtube_agent.py [option]
+```
+
+| Option | Needs a value? | What it does |
+|---|---|---|
+| `--process-next` | No | Makes videos for **every** `.pptx` in `input_ppt/` (despite the name, not just the next one) |
+| `--upload` | No | Used with `--process-next`: also uploads the videos |
+| `--no-upload` | No | Means "don't upload". This is already the default, so it changes nothing |
+| `--input FILE` | Yes, a file path | Makes one video from `FILE`, which can be in any folder |
+| `--auth` | No | Logs in to YouTube and shows your channel name |
+| `-h`, `--help` | No | Shows the list of options |
+| *(none)* | | Same as `--help` |
+
+**Only one action runs.** The application checks the options in this order and
+runs the first one it finds: `--auth`, then `--input`, then `--process-next`.
+For example, `--auth --process-next` only logs in.
+
+**`--upload` only works with `--process-next`.** With `--input`, or on its own, it
+is ignored (P7).
+
+**You can't use `--upload` and `--no-upload` together.** The application stops
+with an error before doing anything.
+
+`--input` compared with `--process-next`:
+
+| | `--input FILE` | `--process-next` |
+|---|---|---|
+| Which files | The one you name | All `.pptx` files in `input_ppt/` |
+| Recorded in `jobs.db` | No | Yes |
+| Checks for duplicates | No | Yes, within 24 hours |
+| Moves the presentation | No | Yes, to `processed/`, `failed/` or `duplicates/` |
+| Can upload | No | Yes, with `--upload` |
+
+Use `--input` to try out a presentation, and `--process-next` for real runs.
+
+### 4.2 `config.json` settings
+
+Change a setting by editing `config.json`. Terminal commands read it fresh every
+time they run.
+
+**Folders**
+
+| Setting | Current value | Meaning |
+|---|---|---|
+| `input_dir` | `"input_ppt"` | Where `--process-next` looks for presentations |
+| `work_dir` | `"work"` | Where temporary files for each run are made |
+| `output_dir` | `"output_videos"` | Where finished videos are saved |
+
+These are relative to the project folder.
+
+**Narration**
+
+| Setting | Current value | Meaning |
+|---|---|---|
+| `voice` | `"en-IN-NeerjaNeural"` | Which voice speaks. Other Indian English voices: `en-IN-PrabhatNeural` (male), `en-IN-NeerjaExpressiveNeural` (female) |
+| `rate` | `"+0%"` | Speaking speed. `"+10%"` is faster, `"-10%"` is slower |
+| `volume` | `"+0%"` | Loudness, in the same format as `rate` |
+| `max_script_chars_per_slide` | `5000` | Longest text spoken for one slide. Longer text is cut off, and a warning is logged |
+
+To see every available voice:
+```bash
+.ytagent/bin/edge-tts --list-voices
+```
+
+**Video**
+
+| Setting | Current value | Meaning |
+|---|---|---|
+| `video_width` | `1920` | Video width in pixels |
+| `video_height` | `1080` | Video height in pixels. 1920 × 1080 is Full HD |
+| `fps` | `25` | Frames per second |
+
+**YouTube**
+
+| Setting | Current value | Meaning |
+|---|---|---|
+| `youtube_privacy` | `"private"` | Who can see uploaded videos: `"private"` (only you), `"unlisted"` (anyone with the link) or `"public"` |
+| `youtube_category_id` | `"27"` | YouTube category. `27` is Education, `28` is Science & Technology |
+| `youtube_language` | `"en"` | Language of the title and description |
+| `youtube_tags` | `["education", "technology", "learning"]` | Search tags added to every video |
+| `channel_description_suffix` | `"Created from a PowerPoint..."` | Text added to the end of every video description |
+| `made_for_kids` | `false` | Whether the videos are made for children. This is a legal declaration to YouTube |
+| `contains_synthetic_media` | `false` | Whether the videos contain realistic AI-generated content. The narration is AI-generated, so check YouTube's disclosure rules before publishing publicly |
+
+The video title is the presentation's file name, with `_` and `-` replaced by
+spaces. `Renewable_Energy_Basics.pptx` becomes "Renewable Energy Basics".
+
+**Processing**
+
+| Setting | Current value | Meaning |
+|---|---|---|
+| `max_workers` | `2` | How many presentations are made into videos at the same time |
+| `delete_input_after_success` | `false` | `true` deletes the presentation after its video is made, instead of moving it to `input_ppt/processed/` |
+
+### 4.3 Server endpoints
+
+Start the server with `./start_agent.sh`. It runs at `http://127.0.0.1:8000`.
+While it's running, http://127.0.0.1:8000/docs shows every endpoint and lets you
+try them in the browser.
+
+| Method | Address | What it does | What it returns |
+|---|---|---|---|
+| `GET` | `/health` | Checks the server is running | `{"status": "ok", ...}` |
+| `POST` | `/process-next` | Same as `--process-next`, never uploads | The batch result, as printed by `--process-next` |
+| `POST` | `/upload-and-process` | Receives one `.pptx` file and makes its video | `{"status": "processed", "result": {...}}` |
+
+**`/process-next`**
+- Returns `{"status": "idle", ...}` if `input_ppt/` is empty.
+- Always uses 2 workers, whatever `max_workers` says (P12).
+
+**`/upload-and-process`**
+- Send the file as a form field called `file`:
+  ```bash
+  curl -X POST -F "file=@path/to/file.pptx" http://127.0.0.1:8000/upload-and-process
+  ```
+- Rejects anything that isn't a `.pptx`, with error `400`.
+- Saves the file in `input_ppt/` with a random prefix, such as
+  `a1b2c3d4_MyFile.pptx`. The output folder gets the same prefix.
+- The request waits until the video is finished, which can take minutes.
+- It is not recorded in `jobs.db` and doesn't check for duplicates (P13).
+- Despite "upload" in its name, it doesn't upload to YouTube. "Upload" means
+  sending the file to the server.
+
+If anything goes wrong, both `POST` endpoints return error `500` with the error
+message.
+
+---
+
+## 5. Code walkthrough
+
+This section follows the code in the order it runs. To jump to a function in VS
+Code, press `Cmd+T`, then type `#` and the function's name, for example
+`#process_pptx`.
+
+Each function is described in the same way:
+
+- **Purpose:** what it is for
+- **Called by / Calls:** how it connects to other functions
+- **Input / Output:** what it receives and what it gives back
+- **Steps:** what it does, in order
+- **Notes:** things worth knowing, and links to problems in Section 7
+
+### Map of the code
+
+```
+main()
+├── setup_logging()
+├── load_config()
+├── authenticate()                 --auth            (5.x, to be written)
+├── process_pptx()                 --input           (5.6)
+└── process_next()                 --process-next    (5.5)
+    ├── job_registry functions     job history       (5.x, to be written)
+    ├── process_pptx()             once per file, 2 at a time
+    └── upload_to_youtube()        only with --upload (5.x, to be written)
+
+process_pptx()                     makes one video   (5.6)
+├── validate_pptx()                                  (5.7)
+├── extract_slide_scripts()                          (5.8)
+│   ├── get_slide_notes()                            (5.9)
+│   └── clean_text()                                 (5.10)
+├── render_slides()                                  (5.11)
+│   └── find_soffice()                               (5.12)
+└── build_video()                                    (5.13)
+    ├── find_ffmpeg()                                (5.12)
+    ├── make_tts()                                   (5.14)
+    ├── probe_duration()                             (5.15)
+    └── srt_time()                                   (5.16)
+```
+
+**Parts of this section**
+
+- 5.1 [How Python starts the file](#51-how-python-starts-the-file)
+- 5.2 [`main()`](#52-main)
+- 5.3 [`load_config()`](#53-load_config)
+- 5.4 [`setup_logging()`](#54-setup_logging)
+- 5.5 [`process_next()`](#55-process_next)
+- 5.6 [`process_pptx()`](#56-process_pptx)
+- 5.7 [`validate_pptx()`](#57-validate_pptx)
+- 5.8 [`extract_slide_scripts()`](#58-extract_slide_scripts)
+- 5.9 [`get_slide_notes()`](#59-get_slide_notes)
+- 5.10 [`clean_text()`](#510-clean_text)
+- 5.11 [`render_slides()`](#511-render_slides)
+- 5.12 [`find_soffice()` and `find_ffmpeg()`](#512-find_soffice-and-find_ffmpeg)
+- 5.13 [`build_video()`](#513-build_video)
+- 5.14 [`make_tts()`](#514-make_tts)
+- 5.15 [`probe_duration()`](#515-probe_duration)
+- 5.16 [`srt_time()`](#516-srt_time)
+- *To be written: YouTube functions, `job_registry.py`, `server.py`*
+
+### 5.1 How Python starts the file
+
+**File:** `ppt_youtube_agent.py`
+
+Python reads the file from top to bottom:
+
+1. **Imports** load the libraries the project uses.
+2. **Constants** are set. These are values that never change while it runs.
+3. Every `def` only **defines** a function. Its code doesn't run yet.
+4. The last two lines decide whether to start:
+
+```python
+if __name__ == "__main__":
+    main()
+```
+
+Python sets `__name__` for you:
+
+| How the file is used | Value of `__name__` | Does `main()` run? |
+|---|---|---|
+| Run directly: `python ppt_youtube_agent.py` | `"__main__"` | Yes |
+| Imported by another file, like `server.py` | `"ppt_youtube_agent"` | No |
+
+This is what lets one file be both a program you run and a set of functions
+`server.py` can use. Without the `if`, starting the server would run `main()`,
+which would reject the server's own options and stop.
+
+**Libraries used**
+
+| Library | Used for |
+|---|---|
+| `python-pptx` (`pptx`) | Reading slides and their text |
+| `pymupdf` | Turning PDF pages into images |
+| `edge_tts` | Text to speech |
+| `googleapiclient`, `google_auth_oauthlib`, `google.oauth2` | YouTube login and upload |
+| `concurrent.futures` | Making several videos at the same time |
+| `subprocess` | Running LibreOffice, FFmpeg and FFprobe |
+| `job_registry` | The project's own job history module |
+
+**Constants**
+
+| Name | Value | Used for |
+|---|---|---|
+| `BASE` | The project folder, worked out from where this file is | Building every other path, so the project works wherever it's placed |
+| `CONFIG_PATH` | `BASE / "config.json"` | Read by `load_config()` |
+| `SCOPES` | The YouTube permissions: upload, and read-only | Asked for when logging in, in `youtube_service()` |
+
+How `BASE` is worked out:
+
+```python
+BASE = Path(__file__).resolve().parent
+```
+
+| Part | Meaning |
+|---|---|
+| `__file__` | Where this Python file is |
+| `Path(...)` | Turns that text into a path object |
+| `.resolve()` | Makes it a full path, starting from `/` |
+| `.parent` | The folder containing the file |
+
+With path objects, `/` joins paths: `BASE / "config.json"` is the
+`config.json` file inside the project folder.
+
+### 5.2 `main()`
+
+**Purpose:** reads the options typed in the terminal and starts the matching
+action.
+
+**Called by:** the last two lines of the file, when it's run directly.
+
+**Calls:** `setup_logging()`, `load_config()`, then one of `authenticate()`,
+`process_pptx()` or `process_next()`.
+
+**Input:** the options typed after the file name. **Output:** nothing returned;
+`--input` and `--process-next` print their result as JSON.
+
+**Steps**
+
+1. **Define the allowed options** with `argparse`:
+   ```python
+   parser.add_argument("--input", help="Process one .pptx file")
+   parser.add_argument("--auth", action="store_true", ...)
+   ```
+   - `--input` needs a value after it. If it isn't typed, its value is `None`.
+   - `action="store_true"` makes an on/off switch: `True` if typed, otherwise
+     `False`.
+   - `--upload` and `--no-upload` are in a *mutually exclusive group*, so only
+     one of them can be used.
+
+2. **Read what was typed:**
+   ```python
+   args = parser.parse_args()
+   ```
+   Dashes become underscores, so `--process-next` becomes `args.process_next`.
+   For `--process-next --upload`:
+
+   | `args.input` | `args.auth` | `args.process_next` | `args.upload` | `args.no_upload` |
+   |---|---|---|---|---|
+   | `None` | `False` | `True` | `True` | `False` |
+
+   If the options are invalid, `parse_args()` prints an error and stops the
+   program here.
+
+3. **Prepare:** `setup_logging()`, then `cfg = load_config()`.
+
+4. **Run one action.** The first matching branch wins:
+   ```python
+   if args.auth:
+       authenticate()
+   elif args.input:
+       result = process_pptx(Path(args.input), cfg)
+       print(json.dumps(result, indent=2))
+   elif args.process_next:
+       max_workers = int(cfg.get("max_workers", 2))
+       result = process_next(upload=args.upload, max_workers=max_workers)
+       print(json.dumps(result, indent=2))
+   else:
+       parser.print_help()
+   ```
+
+**Notes**
+- `args.upload` is only passed to `process_next()`, so `--input` never uploads
+  (P7). `args.no_upload` is never read (P15).
+- There is no `try`/`except` around the actions. If `--input` or `--auth` fails,
+  Python prints the error in the terminal, but it isn't written to
+  `logs/agent.log` (P16).
+
+### 5.3 `load_config()`
+
+**Purpose:** reads `config.json` and turns the folder settings into full paths.
+
+**Called by:** `main()`, `process_next()`, and `server.py` when the server starts.
+
+**Calls:** nothing from this project.
+
+**Input:** none (it reads `CONFIG_PATH`). **Output:** a dictionary with every
+setting, for example `cfg["voice"]`.
+
+**Steps**
+
+```python
+cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+for key in ("input_dir", "work_dir", "output_dir"):
+    cfg[key] = str((BASE / cfg[key]).resolve())
+return cfg
+```
+
+1. Read `config.json` as text and turn the JSON into a Python dictionary.
+2. Change the three folder settings from short names to full paths. `"work"`
+   becomes `/Users/.../PPT_To_YouTube_Agent/work`. This means the application
+   finds its folders even when started from a different folder.
+3. Return the dictionary.
+
+**Notes**
+- Other code reads most settings with a fallback, such as
+  `cfg.get("voice", "en-IN-NeerjaNeural")`. A misspelt setting name is
+  therefore ignored without any warning, and the fallback is used. For
+  `youtube_privacy` the fallback is `"public"` (P14, P17).
+- If `config.json` has a JSON mistake, such as a missing comma, the program stops
+  with a `JSONDecodeError`.
+- If a folder setting is missing, the program stops with a `KeyError`.
+
+### 5.4 `setup_logging()`
+
+**Purpose:** makes log messages appear in the terminal and in `logs/agent.log`.
+
+**Called by:** `main()`, `process_next()`, and `server.py` when the server starts.
+
+**Calls:** nothing from this project.
+
+**Input:** none. **Output:** none.
+
+**Steps**
+
+```python
+log_dir = BASE / "logs"
+log_dir.mkdir(exist_ok=True)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[logging.FileHandler(log_dir / "agent.log", encoding="utf-8"),
+              logging.StreamHandler(sys.stdout)],
+    force=True,
+)
+```
+
+1. Create the `logs/` folder if it doesn't exist.
+2. Set up logging:
+
+   | Setting | Meaning |
+   |---|---|
+   | `level=logging.INFO` | Show `INFO`, `WARNING` and `ERROR` messages, but not `DEBUG` |
+   | `format=...` | Each line looks like `2026-12-15 21:20:32,544 \| INFO \| Video created: ...` |
+   | `FileHandler(...)` | Add each line to the end of `logs/agent.log` |
+   | `StreamHandler(sys.stdout)` | Also print each line in the terminal |
+   | `force=True` | Replace any logging setup that already exists |
+
+After this, any code can write a log line with `logging.info("...")`,
+`logging.warning("...")` or `logging.error("...")`.
+
+**Notes**
+- `main()` and then `process_next()` both call `setup_logging()` and
+  `load_config()`, so a `--process-next` run does each twice. It's harmless,
+  but unnecessary.
+- `agent.log` is never cleared or rotated, so it grows forever (P18).
+- Messages from libraries go into the same log. When you log in, it stores the
+  Google sign-in address and its one-time code. The code expires quickly and
+  `logs/` isn't committed to git, so the risk is low, but the log shouldn't be
+  shared (P19).
+
+### 5.5 `process_next()`
+
+**Purpose:** manages a batch. It finds every presentation waiting in
+`input_ppt/`, skips duplicates, makes the videos, records the results, moves
+the files and, if asked, uploads the videos.
+
+**Called by:** `main()` for `--process-next`, and the server's `/process-next`.
+
+**Calls:** `load_config()`, `setup_logging()`, `process_pptx()`,
+`upload_to_youtube()` and several `job_registry` functions.
+
+**Input:**
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `upload` | `False` | Upload the videos after making them |
+| `max_workers` | `2` | How many presentations to make into videos at the same time |
+
+**Output:** a dictionary describing the batch, which `main()` prints:
+
+```json
+{
+  "status": "completed",
+  "total": 1,
+  "successful": 1,
+  "failed": 0,
+  "results": [
+    {
+      "file": "Renewable_Energy_Basics_Test.pptx",
+      "status": "success",
+      "video": ".../output_videos/Renewable_Energy_Basics_Test/Renewable_Energy_Basics_Test.mp4",
+      "youtube_url": "https://www.youtube.com/watch?v=..."
+    }
+  ]
+}
+```
+
+A failed file has `"status": "failed"` and an `"error"` message. A failed upload
+adds `"upload_error"`. If there are no files, it returns
+`{"status": "idle", "message": "No PowerPoint files found."}`.
+
+The function works in five stages.
+
+#### Stage A: Prepare and find files
+
+```python
+cfg = load_config()
+setup_logging()
+job_registry.initialize_database()
+
+candidates = sorted(
+    p for p in input_dir.glob("*.pptx")
+    if not p.name.startswith("~$")
+)
+```
+
+1. Load the settings, set up logging, and make sure `jobs.db` and its table exist.
+2. List every `.pptx` file directly inside `input_ppt/`, in alphabetical order.
+   Subfolders such as `processed/` aren't searched.
+3. Skip files starting with `~$`. PowerPoint creates these temporary files while
+   a presentation is open.
+4. If nothing is found, return `"idle"`.
+
+#### Stage B: Register each file, or set it aside as a duplicate
+
+```python
+for pptx in candidates:
+    file_hash = job_registry.calculate_file_hash(pptx)
+    is_new, job_info = job_registry.register_job(
+        filename=pptx.name, file_hash=file_hash, stored_path=pptx)
+```
+
+For each file:
+
+1. **Calculate its hash.** A hash is a fingerprint of the file's contents (SHA-256).
+   The same contents always give the same hash, even if the file is renamed.
+2. **Try to register a job** in `jobs.db`. `register_job()` looks for a job with
+   the same hash, created in the last 24 hours, whose status is `processing` or
+   `success`.
+   - **None found:** it creates a job with status `processing` and returns a new
+     job ID. The file is added to the list of jobs to run.
+   - **Found:** the file is a duplicate. It's moved to `input_ppt/duplicates/` and
+     a warning is logged.
+
+A job that **failed** doesn't count as a duplicate, so a fixed presentation can be
+tried again straight away.
+
+#### Stage C: Make the videos, several at a time
+
+```python
+with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    future_to_file = {
+        executor.submit(process_pptx, job["pptx"], cfg): job
+        for job in jobs_to_process
+    }
+    for future in as_completed(future_to_file):
+        ...
+```
+
+**How running several at a time works:**
+
+| Term | Meaning |
+|---|---|
+| `ThreadPoolExecutor(max_workers=2)` | A pool of 2 workers (threads). Each makes one video at a time |
+| `executor.submit(process_pptx, ...)` | Hands one presentation to the pool. It returns a *future*: a ticket for a result that isn't ready yet |
+| `as_completed(...)` | Gives back each future as soon as its video is finished, in the order they finish, not the order they started |
+| `future.result()` | The value `process_pptx()` returned. If `process_pptx()` failed, this raises the same error |
+
+With 5 presentations and 2 workers, two start immediately. Each time one
+finishes, the next one starts.
+
+**When a video is made successfully** (the `try` block):
+
+1. Set the job's status to `success` in `jobs.db`, with the video's path.
+2. Add the result to the list of results.
+3. Deal with the presentation:
+   - If `delete_input_after_success` is `true`, delete it.
+   - Otherwise move it to `input_ppt/processed/`, adding the first 8 characters
+     of the job ID to its name: `MyFile_6f00b89c.pptx`.
+4. Record the presentation's new location in `jobs.db`.
+5. If uploading, set the job's upload status to `pending` and add the video to
+   the upload list.
+
+**When it fails** (the `except` block):
+
+1. Set the job's status to `failed`.
+2. Log the error.
+3. Move the presentation to `input_ppt/failed/`, also with the job ID in its name.
+4. Add the result, with the error message.
+
+One failed presentation doesn't stop the others.
+
+#### Stage D: Upload (only with `upload=True`)
+
+Uploads start only after **all** videos are made, and run one at a time:
+
+```python
+for item in videos_to_upload:
+    job_registry.update_upload_status(item["job_id"], "uploading")
+    video_id = upload_to_youtube(item["video"], cfg)
+```
+
+For each video:
+
+1. Set the upload status to `uploading`, then upload it.
+2. **If the upload fails:** set the upload status to `failed`, log the error, add
+   `"upload_error"` to that file's result, and go on to the next video.
+3. **If it succeeds:**
+   - set the upload status to `success`
+   - add the YouTube link to that file's result
+   - save the link in a text file next to the video:
+     `output_videos/<name>/<name>_youtube_url.txt`
+
+#### Stage E: Summarise
+
+Count the successful and failed videos, log
+`Batch completed. Successful: X, Failed: Y`, and return the result.
+
+`successful` and `failed` only count **making videos**. A batch can show
+`Successful: 1` even when the upload failed, so check `upload_error` or the
+upload status.
+
+#### Statuses in `jobs.db`
+
+A job has two separate statuses:
+
+```
+status          processing ──► success
+                           └─► failed
+
+upload_status   not_requested ──► pending ──► uploading ──► success
+                                                       └─► failed
+```
+
+`upload_status` stays `not_requested` when `--upload` isn't used.
+
+**Notes**
+- Every file is registered as `processing` in Stage B, before any video is made.
+  If the run is stopped (with `Ctrl+C`, a crash or the computer sleeping), those
+  jobs stay `processing`. For the next 24 hours, the same files are treated as
+  duplicates and set aside (P3).
+- **Two runs at the same time can break each other.** If n8n starts a run while
+  another is still going, the second run sees the files being worked on as
+  duplicates and moves them to `duplicates/`. The first run then can't find them.
+  The server and n8n make this likely: n8n calls every 10 minutes, but a batch
+  can take longer (P20).
+- If anything fails **after** a video is made, such as moving the presentation,
+  the `except` block marks the job `failed`, even though the video exists (P21).
+- A video whose upload failed can't be uploaded again without making the video
+  again, and the duplicate check blocks that for 24 hours (P4).
+- A file that is still being copied into `input_ppt/` can be picked up half
+  finished (P22).
+- Duplicates aren't listed in `results`, but are counted in `total`. So
+  `successful + failed` can be less than `total` with no explanation (P23).
+- The YouTube link is saved in a text file, but not in `jobs.db` (P24).
+
+### 5.6 `process_pptx()`
+
+**Purpose:** turns one presentation into a finished video, with subtitles and a
+thumbnail.
+
+**Called by:** `main()` for `--input`, `process_next()` once for each file, and
+the server's `/upload-and-process`.
+
+**Calls:** `validate_pptx()`, `extract_slide_scripts()`, `render_slides()`,
+`build_video()`.
+
+**Input:**
+
+| Parameter | Meaning |
+|---|---|
+| `pptx_path` | The presentation file |
+| `cfg` | The settings from `load_config()` |
+
+**Output:** `{"video": "<full path of the MP4>", "youtube_url": None}`. If
+anything goes wrong, it raises an error, which its caller handles.
+
+**Steps**
+
+1. **Make the path full** with `.resolve()`, then **check the file** with
+   `validate_pptx()`.
+2. **Create a work folder** for this run's temporary files:
+   ```python
+   work = Path(cfg["work_dir"]) / f"{pptx_path.stem}_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+   ```
+   `stem` is the file name without `.pptx`. The current time and 8 random
+   characters make the folder unique, for example
+   `work/MyFile_1765813832_a1b2c3d4/`. This is why two presentations can be
+   processed at the same time without mixing up their files.
+3. **Get the text to speak** for each slide with `extract_slide_scripts()`, and
+   save it as `scripts.json` in the work folder. That file is useful for
+   checking exactly what will be said.
+4. **Make an image of each slide** with `render_slides()`.
+5. **Check the counts match:** there must be exactly one script per image. If
+   not, it stops with `Slide/image count mismatch`.
+6. **Make the video** inside the work folder with `build_video()`. This also
+   makes the `.srt` subtitles and a thumbnail.
+7. **Move the finished files** to `output_videos/<name>/`:
+
+   | File | Contents |
+   |---|---|
+   | `<name>.mp4` | The video |
+   | `<name>.srt` | Subtitles: each slide's text, timed to its narration |
+   | `<name>_thumbnail.jpg` | The first slide, sized 1280 × 720 |
+
+   The output folder is only created once the video exists, so a failed run
+   doesn't leave an empty folder behind.
+8. **Return** the video's path.
+
+**Notes**
+- `youtube_url` is always `None` here. Uploading happens later, in
+  `process_next()`.
+- The work folder is never deleted. Every run leaves its PDF, images, audio and
+  video clips in `work/`, which keeps growing (P25).
+- The output folder is named after the file name only. Processing a different
+  presentation with the same file name **replaces** the earlier video without a
+  warning (P26).
+- **Hidden slides break the count check.** The script list includes hidden
+  slides, but LibreOffice doesn't make images of them. A deck with one hidden
+  slide fails with `Slide/image count mismatch` (P27). This was tested: 3
+  slides with 1 hidden gave 3 scripts and 2 images.
+
+### 5.7 `validate_pptx()`
+
+**Purpose:** rejects a bad file early, with a clear message, before any work
+starts.
+
+**Called by:** `process_pptx()`.
+
+**Input:** `pptx_path`. **Output:** nothing if the file is fine; otherwise it
+raises an error.
+
+**Checks, in order**
+
+| Check | Error if it fails |
+|---|---|
+| The file exists | `FileNotFoundError`: "PowerPoint file does not exist" |
+| It's a file, not a folder | `ValueError`: "Expected a file" |
+| Its name ends in `.pptx` (any capitals) | `ValueError`: "Unsupported file format" |
+| It isn't empty (0 bytes) | `ValueError`: "... is empty" |
+| `python-pptx` can open it | `ValueError`: "... is not a valid or readable PowerPoint presentation" |
+
+**Notes**
+- Old `.ppt` files are rejected. Save them as `.pptx` first.
+- A password-protected presentation can't be opened, so it gets the "not valid"
+  message, which doesn't explain the real reason.
+
+### 5.8 `extract_slide_scripts()`
+
+**Purpose:** decides what will be said on each slide.
+
+**Called by:** `process_pptx()`.
+
+**Calls:** `get_slide_notes()`, `clean_text()`.
+
+**Input:** `pptx_path`, `cfg`. **Output:** a list with one text per slide, in
+slide order: `["text for slide 1", "text for slide 2", ...]`.
+
+**Steps**
+
+1. Open the presentation with `python-pptx`. `prs.slides` gives the slides in
+   the order they appear in the presentation.
+2. For each slide, numbered from 1, choose the text in this order:
+
+   | Priority | Source | Example |
+   |---|---|---|
+   | 1 | The slide's **speaker notes**, from `get_slide_notes()` | The narration you typed in the Notes pane |
+   | 2 | The slide's **visible text**, from every shape that holds text | Title and bullet points |
+   | 3 | The words **"Slide N."** | When the slide has no text at all |
+
+3. If the text is longer than `max_script_chars_per_slide` (5000), cut it to that
+   length and log a warning.
+4. Return the list.
+
+**Notes**
+- **Speaker notes give the best result.** Visible text is usually short bullet
+  points, which don't sound natural when read aloud.
+- For visible text, shapes are read in the order they were added to the slide,
+  which isn't always top to bottom on screen.
+- Text in **tables** and **grouped shapes** isn't read, because those shapes
+  don't count as text boxes (P28).
+- Text that is too long is cut at exactly 5000 characters, which can be in the
+  middle of a word.
+
+### 5.9 `get_slide_notes()`
+
+**Purpose:** reads the speaker notes of one slide.
+
+**Called by:** `extract_slide_scripts()`, once per slide.
+
+**Calls:** `clean_text()`.
+
+**Input:** `slide`, one slide from `prs.slides`. **Output:** the slide's notes as
+cleaned text, or `""` if it has none.
+
+```python
+def get_slide_notes(slide) -> str:
+    if not slide.has_notes_slide:
+        return ""
+    notes_frame = slide.notes_slide.notes_text_frame
+    if notes_frame is None:
+        return ""
+    return clean_text(notes_frame.text)
+```
+
+**Steps**
+
+1. `slide.has_notes_slide` checks whether the slide has a notes page. If not,
+   return `""`. Checking first matters: reading `slide.notes_slide` on a slide
+   without notes would create an empty notes page.
+2. `notes_text_frame` is the text box where the notes are typed. If the notes
+   page has no such box, return `""`.
+3. Clean the text with `clean_text()` and return it. A notes box containing only
+   spaces becomes `""`, so that slide falls back to its visible text.
+
+The notes text box only holds the notes. Slide numbers, dates, headers and
+footers are separate boxes, so they're never read.
+
+**Notes**
+- **History: this replaced `extract_notes_from_pptx()` to fix P2.** The old
+  function opened the `.pptx` as a ZIP of XML files and matched notes to slides
+  by the number in each slide's file name, such as `slide3.xml`. PowerPoint keeps
+  those file names when slides are reordered, so after a reorder, notes were read
+  over the wrong slides with no error. Reading notes from each slide object
+  always follows the real order.
+
+  Tested on a deck with the first slide moved to the end:
+
+  | Position | Slide | Before the fix | After the fix |
+  |---|---|---|---|
+  | 1 | Text only, no notes | Another slide's notes | Its own text |
+  | 2 | Blank | "Slide 2." | "Slide 2." |
+  | 3 | Notes box with only spaces | Its own text | Its own text |
+  | 4 | Has notes | Its title | Its notes |
+
+  The scripts for `Renewable_Energy_Basics_Test.pptx`, which was never
+  reordered, were identical before and after the fix.
+
+### 5.10 `clean_text()`
+
+**Purpose:** tidies text before it is spoken.
+
+**Called by:** `extract_slide_scripts()`, `get_slide_notes()`.
+
+**Input:** any text (or `None`). **Output:** the cleaned text.
+
+```python
+return re.sub(r"\s+", " ", s or "").strip()
+```
+
+- `s or ""` turns `None` into empty text.
+- `re.sub(r"\s+", " ", ...)` replaces every run of spaces, tabs and new lines
+  with one space.
+- `.strip()` removes spaces at the start and end.
+
+`"Point one\n\n  Point two  "` becomes `"Point one Point two"`.
+
+**Notes**
+- New lines are removed, so bullet points without full stops run together
+  when spoken: "Point one Point two", with no pause (P29).
+
+### 5.11 `render_slides()`
+
+**Purpose:** makes one image of each slide.
+
+**Called by:** `process_pptx()`.
+
+**Calls:** `find_soffice()`, then the programs LibreOffice and PyMuPDF.
+
+**Input:** `pptx_path`, and `work`, the run's work folder. **Output:** a list of
+image paths, in slide order: `[.../slides/slide_001.jpg, .../slides/slide_002.jpg, ...]`.
+
+**Steps**
+
+1. **Create three folders** inside the work folder:
+
+   | Folder | Contents |
+   |---|---|
+   | `pdf/` | The presentation as a PDF |
+   | `slides/` | One JPG per slide |
+   | `libreoffice_profile/` | LibreOffice's settings for this run only |
+
+2. **Turn the presentation into a PDF** with LibreOffice:
+   ```bash
+   soffice --headless -env:UserInstallation=<profile folder> --convert-to pdf --outdir <pdf folder> <file.pptx>
+   ```
+
+   | Part | Meaning |
+   |---|---|
+   | `--headless` | Run without opening a window |
+   | `-env:UserInstallation=...` | Use a separate settings folder for this run. Two LibreOffice copies sharing one settings folder can fail, so this is what makes running two at a time safe |
+   | `--convert-to pdf` | Save as PDF, one page per slide |
+
+   The code runs it with `subprocess.run(..., check=True)`. `subprocess` runs
+   another program, and `check=True` raises an error if that program fails.
+3. **Check the PDF exists.** If not, it stops with "LibreOffice did not create the
+   expected PDF".
+4. **Turn each PDF page into a JPG** with PyMuPDF:
+   ```python
+   pix = page.get_pixmap(matrix=pymupdf.Matrix(1.8, 1.8), alpha=False)
+   pix.save(out, jpg_quality=90)
+   ```
+   - `Matrix(1.8, 1.8)` draws the page at 1.8 times its normal size.
+   - `alpha=False` means no transparency, so the background is solid.
+   - `jpg_quality=90` is high quality, out of 100.
+
+**Notes**
+- **Images are slightly smaller than the video.** A standard widescreen slide
+  (13.33 × 7.5 inches) becomes a **1728 × 972** image, which is then enlarged to
+  1920 × 1080. That makes text a little soft (P32). This was checked on your
+  `Renewable_Energy_Basics_Test.pptx`. `Matrix(2.0, 2.0)` would give exactly
+  1920 × 1080.
+- Animations, transitions and embedded videos are lost. Each slide becomes one
+  still image of its final state.
+- LibreOffice draws the slides, not PowerPoint, so fonts and layouts can look
+  slightly different.
+- If LibreOffice freezes, the run waits forever, because there is no time limit
+  (P30). If it fails, the error only says the command "returned non-zero exit
+  status". LibreOffice's own message isn't shown or logged (P31).
+
+### 5.12 `find_soffice()` and `find_ffmpeg()`
+
+**Purpose:** find the LibreOffice and FFmpeg programs on the computer.
+
+**Called by:** `render_slides()` and `build_video()`.
+
+**Output:** the full path of the program, or a `FileNotFoundError` with
+installation advice.
+
+**`find_soffice()`** checks these places in order and returns the first that
+exists:
+
+| Place | Platform |
+|---|---|
+| Anywhere on the `PATH` (`shutil.which("soffice")`) | Any |
+| `/Applications/LibreOffice.app/Contents/MacOS/soffice` | Mac |
+| `C:\Program Files\LibreOffice\program\soffice.exe` and the `(x86)` folder | Windows |
+| `/usr/bin/soffice`, `/usr/local/bin/soffice` | Linux |
+
+The `PATH` is the list of folders the terminal searches when you type a
+program's name.
+
+**`find_ffmpeg()`** only searches the `PATH`.
+
+### 5.13 `build_video()`
+
+**Purpose:** turns the scripts and slide images into the final MP4, plus
+subtitles and a thumbnail.
+
+**Called by:** `process_pptx()`.
+
+**Calls:** `find_ffmpeg()`, `make_tts()`, `probe_duration()`, `srt_time()`, then
+the program FFmpeg.
+
+**Input:**
+
+| Parameter | Meaning |
+|---|---|
+| `pptx_path` | The presentation. Not used inside the function |
+| `scripts` | The text for each slide, from `extract_slide_scripts()` |
+| `slide_images` | The image of each slide, from `render_slides()` |
+| `work` | The run's work folder |
+| `out_mp4` | Where to save the video |
+| `cfg` | The settings |
+
+**Output:** `out_mp4`. The `.srt` and thumbnail are saved next to it.
+
+The function works in five stages.
+
+#### Stage 1: Make the narration
+
+For each slide, one after another:
+
+```python
+asyncio.run(make_tts(script, audio, cfg))      # audio/slide_001.mp3
+durations.append(probe_duration(ffmpeg, audio)) # e.g. 12.4 seconds
+```
+
+`make_tts()` is an `async` function, so it has to be started with
+`asyncio.run()`. Each slide's audio length decides how long that slide stays on
+screen.
+
+#### Stage 2: Make one video clip per slide
+
+FFmpeg combines each image with its audio:
+
+```bash
+ffmpeg -y -loop 1 -framerate 25 -i slide_001.jpg -i slide_001.mp3 \
+  -vf "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1" \
+  -t 12.400 -r 25 -c:v libx264 -preset veryfast -crf 23 \
+  -c:a aac -b:a 160k -pix_fmt yuv420p -shortest segments/segment_001.mp4
+```
+
+| Part | Meaning |
+|---|---|
+| `-y` | Overwrite the output if it exists |
+| `-loop 1 -i slide_001.jpg` | Repeat the image so it becomes a video |
+| `-i slide_001.mp3` | The audio track |
+| `scale=...:force_original_aspect_ratio=decrease` | Resize the image to fit inside 1920 × 1080 without stretching it |
+| `pad=1920:1080:(ow-iw)/2:(oh-ih)/2` | Add black bars to fill 1920 × 1080, keeping the image centred |
+| `setsar=1` | Use square pixels, so players show the right shape |
+| `-t 12.400` | Make the clip exactly as long as the audio |
+| `-r 25` | 25 frames per second (`fps` setting) |
+| `-c:v libx264 -preset veryfast -crf 23` | Encode as H.264, the most compatible video format. `crf 23` is good quality; lower is better and larger |
+| `-c:a aac -b:a 160k` | Encode the audio as AAC at 160 kbit/s |
+| `-pix_fmt yuv420p` | A colour format every player supports |
+| `-shortest` | Stop when the shortest input ends |
+
+The width, height and frame rate come from `config.json`.
+
+#### Stage 3: Join the clips
+
+1. Write a list of the clips to `concat.txt`:
+   ```
+   file '/.../segments/segment_001.mp4'
+   file '/.../segments/segment_002.mp4'
+   ```
+2. Join them:
+   ```bash
+   ffmpeg -y -f concat -safe 0 -i concat.txt -c copy -movflags +faststart out.mp4
+   ```
+
+   | Part | Meaning |
+   |---|---|
+   | `-f concat -i concat.txt` | Read the clips from the list, one after another |
+   | `-safe 0` | Allow full paths in the list |
+   | `-c copy` | Join without re-encoding, which is fast and loses no quality. This works because every clip has the same format |
+   | `-movflags +faststart` | Put the video's index at the start of the file, so it can start playing before it has fully downloaded |
+
+#### Stage 4: Write the subtitles
+
+One subtitle per slide, showing that slide's whole text for as long as it is on
+screen. `srt_time()` formats the times:
+
+```
+1
+00:00:00,000 --> 00:00:12,400
+Text spoken on slide 1
+
+2
+00:00:12,400 --> 00:00:20,900
+Text spoken on slide 2
+```
+
+#### Stage 5: Make the thumbnail
+
+FFmpeg resizes the first slide's image to 1280 × 720, with black bars if needed,
+and saves it as `<name>_thumbnail.jpg`.
+
+**Notes**
+- Slides follow each other with no pause. The next slide's narration starts the
+  moment the previous one ends (P34).
+- Each subtitle is a whole slide's text, which can be a long paragraph on screen
+  at once (P36). The subtitles and thumbnail aren't uploaded to YouTube.
+- Narration is made one slide at a time, even though the slides don't depend on
+  each other.
+- A file name containing an apostrophe, such as `Saksham's Deck.pptx`, would
+  probably break the clip list in Stage 3, because `'` marks the start and end of
+  each path there (P35, not tested).
+- Like `render_slides()`, FFmpeg has no time limit and its error messages aren't
+  shown (P30, P31).
+- Leftover code: the `pptx_path` parameter isn't used, and a commented-out test
+  line, `# raise RuntimeError("TEST: ...")`, is still in the function (P37).
+
+### 5.14 `make_tts()`
+
+**Purpose:** turns one slide's text into spoken audio.
+
+**Called by:** `build_video()`, once per slide.
+
+**Input:** `text`, `out_file` (the MP3 to create), `cfg`. **Output:** none; it
+saves the MP3.
+
+```python
+communicate = edge_tts.Communicate(
+    text=text, voice=voice,
+    rate=cfg.get("rate", "+0%"),
+    volume=cfg.get("volume", "+0%"),
+)
+await communicate.save(str(out_file))
+```
+
+It sends the text to Microsoft's online text-to-speech service, with the voice,
+speed and volume from `config.json`, and saves the reply as an MP3.
+
+`async def` and `await` mean the function waits for the internet without
+blocking. That's why `build_video()` starts it with `asyncio.run()`.
+
+**Notes**
+- It needs internet. There is no retry, so one brief network problem fails the
+  whole video (P33).
+- `edge-tts` isn't an official Microsoft product. If Microsoft changes the
+  service, it can stop working without notice.
+
+### 5.15 `probe_duration()`
+
+**Purpose:** measures how long an audio file is.
+
+**Called by:** `build_video()`, once per slide.
+
+**Input:** `ffmpeg` (FFmpeg's path), `audio_path`. **Output:** the length in
+seconds, such as `12.4`.
+
+**Steps**
+
+1. Look for `ffprobe`, a tool that comes with FFmpeg. Check next to FFmpeg
+   first, then on the `PATH`. If it isn't found, raise `FileNotFoundError`.
+2. Ask it for the length only:
+   ```bash
+   ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 slide_001.mp3
+   ```
+   This prints only a number, such as `12.400000`.
+3. Return that number, but at least `0.5`, so a slide is never shown for less
+   than half a second.
+
+### 5.16 `srt_time()`
+
+**Purpose:** formats seconds the way subtitle files need.
+
+**Called by:** `build_video()`.
+
+**Input:** seconds, such as `75.5`. **Output:** text in the form
+`HH:MM:SS,mmm`, such as `00:01:15,500`.
+
+It converts the seconds to milliseconds, then splits them into hours, minutes,
+seconds and milliseconds with `divmod()`, which gives both the result of a
+division and the remainder.
+
+---
+
+## 7. Known problems and improvements
+
+Problems found while exploring the code. Each has an ID so other sections can
+refer to it.
+
+| ID | Problem | Where | Status |
+|---|---|---|---|
+| P1 | Finished videos were recorded as failed in `jobs.db` | `process_next()` | Fixed |
+| P2 | Speaker notes were read over the wrong slide after slides were reordered (tested) | `extract_slide_scripts()`, now `get_slide_notes()` | Fixed |
+| P3 | A run that is interrupted leaves its job as `processing`, so a rerun within 24 hours is treated as a duplicate | `register_job()` | Open |
+| P4 | A failed upload can't be retried without making the video again | `process_next()` | Open |
+| P5 | An expired YouTube login crashes instead of opening the browser | `youtube_service()` | Open |
+| P6 | The server and n8n never upload | `server.py` | Open |
+| P7 | `--input` ignores `--upload` without any warning | `main()` | Open |
+| P8 | There is no shortcut script that uploads | `*.sh` | Open |
+| P9 | The `.sh` scripts end with a stray `EOF` line, which prints `EOF: command not found` | `*.sh` | Open |
+| P10 | The `.bat` scripts start with a stray `\` line and use a `.venv` folder instead of `.ytagent` | `*.bat` | Open |
+| P11 | `README.md` calls the server endpoint `/upload-and-publish`, but the code calls it `/upload-and-process` | `README.md` | Open |
+| P12 | The server's `/process-next` always uses 2 workers and ignores `max_workers` | `server.py` | Open |
+| P13 | `/upload-and-process` isn't recorded in `jobs.db`, doesn't check for duplicates, and only reads `config.json` when the server starts | `server.py` | Open |
+| P14 | If `youtube_privacy` is missing from `config.json`, videos are uploaded as **public** | `upload_to_youtube()` | Open |
+| P15 | `--no-upload` exists but is never checked | `main()` | Open |
+| P16 | When `--input` or `--auth` fails, the error isn't written to `logs/agent.log` | `main()` | Open |
+| P17 | `config.json` isn't checked: a misspelt setting is ignored without a warning, and a fallback value is used | `load_config()` | Open |
+| P18 | `logs/agent.log` is never cleared or rotated, so it keeps growing | `setup_logging()` | Open |
+| P19 | The log stores the Google sign-in address and its one-time code (low risk, but don't share the log) | `setup_logging()` | Open |
+| P20 | Two runs at the same time (for example n8n and a manual run) can break each other: the second moves the first run's files to `duplicates/` | `process_next()` | Open |
+| P21 | An error after the video is made, such as when moving the presentation, marks the job `failed` even though the video exists | `process_next()` | Open |
+| P22 | A presentation that is still being copied into `input_ppt/` can be picked up half finished | `process_next()` | Open |
+| P23 | Duplicates are counted in `total` but not listed in `results` | `process_next()` | Open |
+| P24 | The YouTube link is saved in a text file, but not in `jobs.db` | `process_next()` | Open |
+| P25 | The `work/` folder is never cleaned up, so it keeps growing | `process_pptx()` | Open |
+| P26 | A different presentation with the same file name replaces the earlier video without a warning | `process_pptx()` | Open |
+| P27 | A presentation with a hidden slide always fails with `Slide/image count mismatch` (tested) | `process_pptx()` | Open |
+| P28 | Text in tables and grouped shapes isn't read when a slide has no notes | `extract_slide_scripts()` | Open |
+| P29 | Bullet points without full stops run together when spoken, with no pause | `clean_text()` | Open |
+| P30 | LibreOffice and FFmpeg have no time limit, so if one freezes, the run waits forever | `render_slides()`, `build_video()` | Open |
+| P31 | When LibreOffice or FFmpeg fails, its own error message isn't shown or logged | `render_slides()`, `build_video()` | Open |
+| P32 | Slide images are 1728 × 972 and are enlarged to 1920 × 1080, which makes text slightly soft (checked) | `render_slides()` | Open |
+| P33 | Text-to-speech has no retry, so a brief network problem fails the whole video | `make_tts()` | Open |
+| P34 | There is no pause between slides | `build_video()` | Open |
+| P35 | A file name containing an apostrophe probably breaks joining the clips (not tested) | `build_video()` | Open |
+| P36 | Each subtitle shows a whole slide's text at once | `build_video()` | Open |
+| P37 | Leftover code: an unused `pptx_path` parameter and a commented-out test line | `build_video()` | Open |
