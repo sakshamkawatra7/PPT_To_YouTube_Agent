@@ -14,6 +14,7 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import uuid
 
 import job_registry
@@ -429,10 +430,67 @@ def authenticate():
         logging.info("Authenticated YouTube channel: %s (%s)", item["snippet"]["title"], item["id"])
     logging.info("OAuth token saved. You can now upload automatically.")
 
+@contextmanager
+def batch_lock(lock_path: Path):
+    """
+    Hold an exclusive lock while one batch runs.
+
+    Yields True if this run got the lock, or False if another batch
+    already holds it. The operating system releases the lock when the
+    file is closed, including when the program crashes or is killed,
+    so a crashed run never blocks later runs.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = open(lock_path, "a+")
+
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+
+        try:
+            yield True
+        finally:
+            if os.name == "nt":
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+
+    finally:
+        lock_file.close()
+
+
 def process_next(upload=False, max_workers=2):
+    """
+    Process every presentation waiting in input_ppt, unless another
+    batch is already running.
+    """
     cfg = load_config()
     setup_logging()
 
+    lock_path = Path(cfg["work_dir"]) / "process_next.lock"
+
+    with batch_lock(lock_path) as acquired:
+        if not acquired:
+            logging.warning(
+                "Another batch is already running. Skipping this run."
+            )
+            return {
+                "status": "busy",
+                "message": "Another batch is already running.",
+            }
+
+        return _process_batch(cfg, upload, max_workers)
+
+
+def _process_batch(cfg, upload, max_workers):
     job_registry.initialize_database()
 
     input_dir = Path(cfg["input_dir"])
