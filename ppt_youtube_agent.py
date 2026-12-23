@@ -497,6 +497,19 @@ def process_next(upload=False, max_workers=2, log_busy=True):
 def _process_batch(cfg, upload, max_workers):
     job_registry.initialize_database()
 
+    # This runs inside the batch lock, so no other batch is running:
+    # anything still marked as in progress was left by a run that died.
+    # Without this, its files would be treated as duplicates for 24 hours.
+    interrupted_jobs, interrupted_uploads = job_registry.fail_interrupted_jobs()
+
+    if interrupted_jobs or interrupted_uploads:
+        logging.warning(
+            "Found work left by an interrupted run: marked %s job(s) and "
+            "%s upload(s) as failed.",
+            interrupted_jobs,
+            interrupted_uploads,
+        )
+
     input_dir = Path(cfg["input_dir"])
     input_dir.mkdir(parents=True, exist_ok=True)
 
