@@ -256,8 +256,8 @@ There are three places to control the application:
 | Option | Needs a value? | What it does |
 |---|---|---|
 | `--process-next` | No | Makes videos for **every** `.pptx` in `input_ppt/` (despite the name, not just the next one) |
-| `--upload` | No | Used with `--process-next`: also uploads the videos |
-| `--no-upload` | No | Means "don't upload". This is already the default, so it changes nothing |
+| `--upload` | No | Used with `--process-next` or `--input`: also uploads the videos |
+| `--no-upload` | No | Means "don't upload". This is already the default; it lets scripts say so explicitly |
 | `--input FILE` | Yes, a file path | Makes one video from `FILE`, which can be in any folder |
 | `--auth` | No | Logs in to YouTube and shows your channel name |
 | `-h`, `--help` | No | Shows the list of options |
@@ -267,8 +267,12 @@ There are three places to control the application:
 runs the first one it finds: `--auth`, then `--input`, then `--process-next`.
 For example, `--auth --process-next` only logs in.
 
-**`--upload` only works with `--process-next`.** With `--input`, or on its own, it
-is ignored (P7).
+**`--upload` works with `--process-next` and `--input`.** On its own, with no
+action, it does nothing.
+
+**If anything fails, the error is written to `logs/agent.log`** as well as shown
+on screen, and the program stops with exit code `1`. A script can check that
+code to see whether the run worked.
 
 **You can't use `--upload` and `--no-upload` together.** The application stops
 with an error before doing anything.
@@ -281,7 +285,7 @@ with an error before doing anything.
 | Recorded in `jobs.db` | No | Yes |
 | Checks for duplicates | No | Yes, within 24 hours |
 | Moves the presentation | No | Yes, to `processed/`, `failed/` or `duplicates/` |
-| Can upload | No | Yes, with `--upload` |
+| Can upload | Yes, with `--upload` | Yes, with `--upload` |
 
 Use `--input` to try out a presentation, and `--process-next` for real runs.
 
@@ -289,6 +293,22 @@ Use `--input` to try out a presentation, and `--process-next` for real runs.
 
 Change a setting by editing `config.json`. Terminal commands read it fresh every
 time they run.
+
+**`config.json` is checked every time it's read:**
+- A setting name the application doesn't know, usually a misspelling such as
+  `"youtube_privcy"`, is logged as a warning and ignored:
+  ```
+  config.json has an unknown setting "youtube_privcy". It is ignored. Check its spelling.
+  ```
+- A wrong value stops the program with a list of every problem found, for example:
+  ```
+  config.json has a problem:
+  - "youtube_privacy" is 'publik'; it must be one of: private, unlisted, public.
+  - "video_width" is 1921; it must be an even whole number, such as 1920 or 1080 (the video format needs even sizes).
+  ```
+- A JSON mistake, such as a missing comma, stops it with the line and column.
+
+Any setting except the three folders can be left out, and a default is used.
 
 **Folders**
 
@@ -326,7 +346,7 @@ To see every available voice:
 
 | Setting | Current value | Meaning |
 |---|---|---|
-| `youtube_privacy` | `"private"` | Who can see uploaded videos: `"private"` (only you), `"unlisted"` (anyone with the link) or `"public"` |
+| `youtube_privacy` | `"private"` | Who can see uploaded videos: `"private"` (only you), `"unlisted"` (anyone with the link) or `"public"`. If left out, `"private"` is used |
 | `youtube_category_id` | `"27"` | YouTube category. `27` is Education, `28` is Science & Technology |
 | `youtube_language` | `"en"` | Language of the title and description |
 | `youtube_tags` | `["education", "technology", "learning"]` | Search tags added to every video |
@@ -360,7 +380,7 @@ try them in the browser.
 **`/process-next`**
 - Returns `{"status": "idle", ...}` if `input_ppt/` is empty.
 - Returns `{"status": "busy", ...}` if a batch is already running.
-- Always uses 2 workers, whatever `max_workers` says (P12).
+- Uses `max_workers` from `config.json`, like the terminal commands.
 
 **`/upload-and-process`**
 - Send the file as a form field called `file`:
@@ -599,64 +619,115 @@ action.
    If the options are invalid, `parse_args()` prints an error and stops the
    program here.
 
-3. **Prepare:** `setup_logging()`, then `cfg = load_config()`.
+3. **Prepare logging** with `setup_logging()`.
 
-4. **Run one action.** The first matching branch wins:
+4. **Load the settings and run one action**, inside `try`/`except`. The first
+   matching branch wins:
    ```python
-   if args.auth:
-       authenticate()
-   elif args.input:
-       result = process_pptx(Path(args.input), cfg)
-       print(json.dumps(result, indent=2))
-   elif args.process_next:
-       max_workers = int(cfg.get("max_workers", 2))
-       result = process_next(upload=args.upload, max_workers=max_workers)
-       print(json.dumps(result, indent=2))
-   else:
-       parser.print_help()
+   try:
+       cfg = load_config()
+       if args.auth:
+           authenticate()
+       elif args.input:
+           result = process_pptx(Path(args.input), cfg)
+           if args.upload:
+               video = Path(result["video"])
+               video_id = upload_to_youtube(video, cfg)
+               result["youtube_url"] = f"https://www.youtube.com/watch?v={video_id}"
+               save_youtube_url(video, result["youtube_url"])
+           print(json.dumps(result, indent=2))
+       elif args.process_next:
+           result = process_next(upload=args.upload)
+           print(json.dumps(result, indent=2))
+       else:
+           parser.print_help()
+   except Exception:
+       logging.exception("Stopped because of an error.")
+       sys.exit(1)
    ```
 
+   - `--input --upload` uploads the finished video and saves its link with
+     `save_youtube_url()`, the same helper the batch uses.
+   - `process_next()` reads `max_workers` from `config.json` itself.
+   - `logging.exception()` writes the error **and its full traceback** to the
+     terminal and to `logs/agent.log`. `sys.exit(1)` then stops the program with
+     exit code `1`, which means "failed".
+
 **Notes**
-- `args.upload` is only passed to `process_next()`, so `--input` never uploads
-  (P7). `args.no_upload` is never read (P15).
-- There is no `try`/`except` around the actions. If `--input` or `--auth` fails,
-  Python prints the error in the terminal, but it isn't written to
-  `logs/agent.log` (P16).
+- `args.no_upload` is never read. That's intended: not uploading is the default,
+  and the option only lets a script say so explicitly. Being in the mutually
+  exclusive group, it also stops `--upload --no-upload` (P15).
+
+**Tested**
+
+| Test | Result |
+|---|---|
+| `--input` with a file that doesn't exist | Exit code `1`; the error and traceback are in `agent.log` |
+| `--input FILE --upload` (upload replaced by a stand-in) | Printed the YouTube link and saved `<name>_youtube_url.txt` |
+| `--upload --no-upload` | Still refused by `argparse` |
 
 ### 5.3 `load_config()`
 
-**Purpose:** reads `config.json` and turns the folder settings into full paths.
+**Purpose:** reads `config.json`, checks it, and turns the folder settings into
+full paths.
 
 **Called by:** `main()`, `process_next()`, and `server.py` when the server starts.
 
-**Calls:** nothing from this project.
+**Calls:** `check_config()`.
 
 **Input:** none (it reads `CONFIG_PATH`). **Output:** a dictionary with every
 setting, for example `cfg["voice"]`.
 
 **Steps**
 
-```python
-cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-for key in ("input_dir", "work_dir", "output_dir"):
-    cfg[key] = str((BASE / cfg[key]).resolve())
-return cfg
-```
+1. **Read and parse** `config.json`. If the JSON is broken, raise `ValueError`
+   with the line and column, for example *"config.json is not valid JSON:
+   Expecting ',' delimiter at line 4, column 3. Check for a missing comma or
+   quote."*
+2. **Warn about unknown setting names.** Any name not in `KNOWN_SETTINGS` is
+   logged as a warning. Each name is warned about **once** per run, which is
+   kept in `_warned_unknown_settings`, so the server's background task, which
+   reads the settings every 5 seconds while it waits, doesn't repeat it.
+3. **Check the values** with `check_config()`. If it finds problems, raise
+   `ValueError` listing all of them at once, so they can all be fixed in one go.
+4. **Change the three folder settings to full paths.** `"work"` becomes
+   `/Users/.../PPT_To_YouTube_Agent/work`, so the application finds its folders
+   even when started from a different folder.
+5. Return the dictionary.
 
-1. Read `config.json` as text and turn the JSON into a Python dictionary.
-2. Change the three folder settings from short names to full paths. `"work"`
-   becomes `/Users/.../PPT_To_YouTube_Agent/work`. This means the application
-   finds its folders even when started from a different folder.
-3. Return the dictionary.
+**`check_config()`** returns a list of problems, one sentence each. Settings that
+are left out are fine, except the folders:
+
+| Settings | Rule |
+|---|---|
+| `input_dir`, `work_dir`, `output_dir` | Required, text |
+| `youtube_privacy` | One of `private`, `unlisted`, `public` |
+| `max_workers`, `fps`, `max_script_chars_per_slide` | Whole number, at least 1 |
+| `video_width`, `video_height` | Even whole number. The H.264 video format with `yuv420p` colour can't have odd sizes |
+| `rate`, `volume` | Like `"+0%"`, `"+10%"` or `"-10%"`. The sign is required by the voice service |
+| `made_for_kids`, `contains_synthetic_media`, `delete_input_after_success` | `true` or `false`, without quotes |
+| `voice`, `youtube_language`, `channel_description_suffix` | Text |
+| `youtube_category_id` | A number |
+| `youtube_tags` | A list of text |
+
+`True` and `False` count as numbers in Python, so `is_int()` rules them out on
+purpose: `"max_workers": true` is a mistake, not 1.
 
 **Notes**
-- Other code reads most settings with a fallback, such as
-  `cfg.get("voice", "en-IN-NeerjaNeural")`. A misspelt setting name is
-  therefore ignored without any warning, and the fallback is used. For
-  `youtube_privacy` the fallback is `"public"` (P14, P17).
-- If `config.json` has a JSON mistake, such as a missing comma, the program stops
-  with a `JSONDecodeError`.
-- If a folder setting is missing, the program stops with a `KeyError`.
+- If `youtube_privacy` is left out, uploads use `"private"`, the safe choice. It
+  used to be `"public"` (fixes P14).
+- `server.py` calls `setup_logging()` before `load_config()`, so warnings at
+  start-up reach the log.
+
+**Tested**
+
+| Test | Result |
+|---|---|
+| Misspelt `"youtube_privcy"`, loaded twice | One warning; uploads used `private` |
+| Six wrong values at once | All six listed in one error |
+| A missing comma | Error with line 4, column 3 |
+| A missing `output_dir` | Clear error instead of a `KeyError` |
+| Your real `config.json` | No problems, no unknown settings |
 
 ### 5.4 `setup_logging()`
 
@@ -1601,17 +1672,17 @@ refer to it.
 | P4 | A failed upload can't be retried without making the video again | `process_next()` | Open |
 | P5 | An expired YouTube login crashed instead of opening the browser. Now `--auth` signs in again, and upload runs stop with a clear message | `youtube_service()` | Fixed |
 | P6 | The server and n8n never upload | `server.py` | Open |
-| P7 | `--input` ignores `--upload` without any warning | `main()` | Open |
+| P7 | `--input` ignored `--upload` without any warning. It now uploads | `main()` | Fixed |
 | P8 | There is no shortcut script that uploads | `*.sh` | Open |
 | P9 | The `.sh` scripts end with a stray `EOF` line, which prints `EOF: command not found` | `*.sh` | Open |
 | P10 | The `.bat` scripts start with a stray `\` line and use a `.venv` folder instead of `.ytagent` | `*.bat` | Open |
 | P11 | `README.md` calls the server endpoint `/upload-and-publish`, but the code calls it `/upload-and-process` | `README.md` | Open |
-| P12 | The server's `/process-next` always uses 2 workers and ignores `max_workers` | `server.py` | Open |
+| P12 | The server's `/process-next` always used 2 workers. `process_next()` now reads `max_workers` from `config.json` | `process_next()` | Fixed |
 | P13 | `/upload-and-process` wasn't recorded in `jobs.db` and didn't check for duplicates. It now queues files for a normal batch. (It still reads `input_dir` from `config.json` only when the server starts) | `server.py` | Fixed |
-| P14 | If `youtube_privacy` is missing from `config.json`, videos are uploaded as **public** | `upload_to_youtube()` | Open |
-| P15 | `--no-upload` exists but is never checked | `main()` | Open |
-| P16 | When `--input` or `--auth` fails, the error isn't written to `logs/agent.log` | `main()` | Open |
-| P17 | `config.json` isn't checked: a misspelt setting is ignored without a warning, and a fallback value is used | `load_config()` | Open |
+| P14 | If `youtube_privacy` was missing, videos were uploaded as **public**. Now `private` | `upload_to_youtube()` | Fixed |
+| P15 | `--no-upload` is never checked. Intended: it's the default and documented as an explicit option | `main()` | Fixed (documented) |
+| P16 | When `--input` or `--auth` failed, the error wasn't written to `logs/agent.log`. Now it is, with exit code 1 | `main()` | Fixed |
+| P17 | `config.json` wasn't checked. Unknown settings now give a warning, and wrong values a clear error | `load_config()`, `check_config()` | Fixed |
 | P18 | `logs/agent.log` is never cleared or rotated, so it keeps growing | `setup_logging()` | Open |
 | P19 | The log stores the Google sign-in address and its one-time code (low risk, but don't share the log) | `setup_logging()` | Open |
 | P20 | Two runs at the same time (for example n8n and a manual run) could break each other: the second moved the first run's files to `duplicates/` | `process_next()`, now `batch_lock()` | Fixed |
