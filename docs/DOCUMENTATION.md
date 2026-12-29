@@ -119,15 +119,35 @@ Authenticated YouTube channel: <channel name> (UC...)
 Your login is saved in `token.json`.
 
 **The login expires every 7 days** while the Google app is in Testing mode. When
-an upload fails with `invalid_grant`, log in again:
+it has expired, an upload run stops with this message:
+
+```
+YouTube login is missing or has expired. Sign in again with ./authenticate_youtube.sh
+(or: python ppt_youtube_agent.py --auth), then retry.
+```
+
+Sign in again with:
 
 ```bash
-rm token.json
 ./authenticate_youtube.sh
 ```
 
-Delete `token.json` first. With an expired file present, the script crashes
-instead of opening the browser (see problem P5).
+It notices the expired login, opens the browser, and saves the new login. There's
+no need to delete `token.json` first.
+
+**Only `--auth` opens the browser.** Upload runs never do, because they may be
+started by n8n or the server with nobody at the computer to sign in. They stop
+with the message above instead.
+
+How the saved login is handled, in `youtube_service()`:
+
+| Saved login | `--auth` | Upload run |
+|---|---|---|
+| Valid | Used | Used |
+| Expired, but Google renews it | Renewed and saved | Renewed and saved |
+| Expired or revoked, Google refuses (`invalid_grant`) | Opens the browser | Stops with the message |
+| `token.json` missing, empty or damaged | Opens the browser | Stops with the message |
+| No internet while renewing | Stops with a network error, no browser | Stops with a network error |
 
 ---
 
@@ -1504,7 +1524,7 @@ refer to it.
 | P2 | Speaker notes were read over the wrong slide after slides were reordered (tested) | `extract_slide_scripts()`, now `get_slide_notes()` | Fixed |
 | P3 | A run that was interrupted left its job as `processing`, so a rerun within 24 hours was treated as a duplicate | `_process_batch()`, `fail_interrupted_jobs()` | Fixed |
 | P4 | A failed upload can't be retried without making the video again | `process_next()` | Open |
-| P5 | An expired YouTube login crashes instead of opening the browser | `youtube_service()` | Open |
+| P5 | An expired YouTube login crashed instead of opening the browser. Now `--auth` signs in again, and upload runs stop with a clear message | `youtube_service()` | Fixed |
 | P6 | The server and n8n never upload | `server.py` | Open |
 | P7 | `--input` ignores `--upload` without any warning | `main()` | Open |
 | P8 | There is no shortcut script that uploads | `*.sh` | Open |
