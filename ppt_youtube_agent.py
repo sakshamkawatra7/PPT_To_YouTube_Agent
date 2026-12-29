@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, json, logging, re, shutil, subprocess, sys, time
+import argparse, json, logging, re, shutil, signal, subprocess, sys, time
 from pathlib import Path
 import os
 
@@ -132,6 +132,83 @@ def find_ffmpeg() -> str:
     return exe
 
 
+# Time limits for outside programs, in seconds. They are generous: each
+# step normally takes seconds. Without them, a frozen program would make
+# the batch wait forever while holding the batch lock.
+LIBREOFFICE_TIMEOUT = 10 * 60
+FFMPEG_CLIP_TIMEOUT = 5 * 60
+FFMPEG_JOIN_TIMEOUT = 10 * 60
+QUICK_COMMAND_TIMEOUT = 60
+
+
+def _last_lines(text: str, count: int = 3) -> str:
+    """Return the last few non-empty lines of a program's output, joined with " | "."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return " | ".join(lines[-count:])
+
+
+def _stop_process_tree(process: subprocess.Popen) -> None:
+    """Stop a program and every process it started."""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+            )
+        else:
+            # The program was started in its own process group (see
+            # run_command), so this stops its helper processes too.
+            os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        pass  # It has already ended.
+
+
+def run_command(cmd: list[str], description: str, timeout: int) -> subprocess.CompletedProcess:
+    """
+    Run an outside program, such as LibreOffice or FFmpeg.
+
+    - If it runs longer than `timeout` seconds, stop it and every process
+      it started, and raise an error.
+    - If it fails, raise an error that includes the end of its own error
+      output, not just the exit code.
+
+    `description` says what was being done, for the error message, for
+    example "LibreOffice converting MyFile.pptx to PDF".
+    """
+    if os.name == "nt":
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        group = {"start_new_session": True}
+
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **group,
+    )
+
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _stop_process_tree(process)
+        try:
+            process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        raise RuntimeError(
+            f"{description} took longer than {timeout} seconds and was stopped."
+        )
+
+    if process.returncode != 0:
+        detail = _last_lines(stderr) or _last_lines(stdout) or "no error message"
+        raise RuntimeError(
+            f"{description} failed (exit code {process.returncode}): {detail}"
+        )
+
+    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
 def render_slides(pptx_path: Path, work: Path) -> list[Path]:
     pdf_dir = work / "pdf"
     img_dir = work / "slides"
@@ -159,11 +236,10 @@ def render_slides(pptx_path: Path, work: Path) -> list[Path]:
 
     logging.info("Rendering PowerPoint to PDF: %s", pptx_path.name)
 
-    subprocess.run(
+    run_command(
         cmd,
-        check=True,
-        capture_output=True,
-        text=True,
+        f"LibreOffice converting {pptx_path.name} to PDF",
+        LIBREOFFICE_TIMEOUT,
     )
 
     pdf_path = pdf_dir / (pptx_path.stem + ".pdf")
@@ -223,7 +299,7 @@ def probe_duration(ffmpeg: str, audio_path: Path) -> float:
             "FFprobe not found. Install FFmpeg and ensure FFprobe is available in PATH."
         )
 
-    result = subprocess.run(
+    result = run_command(
         [
             ffprobe,
             "-v", "error",
@@ -231,9 +307,8 @@ def probe_duration(ffmpeg: str, audio_path: Path) -> float:
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(audio_path),
         ],
-        check=True,
-        capture_output=True,
-        text=True,
+        f"FFprobe measuring {audio_path.name}",
+        QUICK_COMMAND_TIMEOUT,
     )
 
     return max(0.5, float(result.stdout.strip()))
@@ -273,16 +348,17 @@ def build_video(pptx_path: Path, scripts: list[str], slide_images: list[Path], w
             "-c:a", "aac", "-b:a", "160k", "-pix_fmt", "yuv420p",
             "-shortest", str(segment)
         ]
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        run_command(cmd, f"FFmpeg making the clip for slide {i}", FFMPEG_CLIP_TIMEOUT)
         # raise RuntimeError("TEST: Simulated video generation failure")
         segment_paths.append(segment)
 
     concat_file = work / "concat.txt"
     concat_file.write_text("".join(f"file '{p.as_posix()}'\n" for p in segment_paths), encoding="utf-8")
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
+    run_command(
         [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", "-movflags", "+faststart", str(out_mp4)],
-        check=True, capture_output=True, text=True
+        "FFmpeg joining the clips",
+        FFMPEG_JOIN_TIMEOUT,
     )
 
     # Simple slide-level subtitle file, aligned to each slide's narration duration.
@@ -294,9 +370,11 @@ def build_video(pptx_path: Path, scripts: list[str], slide_images: list[Path], w
 
     # Use the first slide as a simple 16:9 thumbnail.
     thumb = out_mp4.with_name(out_mp4.stem + "_thumbnail.jpg")
-    subprocess.run([ffmpeg, "-y", "-i", str(slide_images[0]), "-vf",
-                    f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
-                    "-frames:v", "1", str(thumb)], check=True, capture_output=True, text=True)
+    run_command([ffmpeg, "-y", "-i", str(slide_images[0]), "-vf",
+                 f"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+                 "-frames:v", "1", str(thumb)],
+                "FFmpeg making the thumbnail",
+                QUICK_COMMAND_TIMEOUT)
     return out_mp4
 
 def youtube_service(interactive: bool = False):

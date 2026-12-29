@@ -462,11 +462,14 @@ process_pptx()                     makes one video   (5.6)
 │   ├── get_slide_notes()                            (5.9)
 │   └── clean_text()                                 (5.10)
 ├── render_slides()                                  (5.11)
-│   └── find_soffice()                               (5.12)
+│   ├── find_soffice()                               (5.12)
+│   └── run_command()       LibreOffice              (5.12a)
 └── build_video()                                    (5.13)
     ├── find_ffmpeg()                                (5.12)
     ├── make_tts()                                   (5.14)
     ├── probe_duration()                             (5.15)
+    │   └── run_command()   FFprobe                  (5.12a)
+    ├── run_command()       FFmpeg                   (5.12a)
     └── srt_time()                                   (5.16)
 ```
 
@@ -486,6 +489,7 @@ process_pptx()                     makes one video   (5.6)
 - 5.10 [`clean_text()`](#510-clean_text)
 - 5.11 [`render_slides()`](#511-render_slides)
 - 5.12 [`find_soffice()` and `find_ffmpeg()`](#512-find_soffice-and-find_ffmpeg)
+- 5.12a [`run_command()`](#512a-run_command)
 - 5.13 [`build_video()`](#513-build_video)
 - 5.14 [`make_tts()`](#514-make_tts)
 - 5.15 [`probe_duration()`](#515-probe_duration)
@@ -1276,8 +1280,9 @@ image paths, in slide order: `[.../slides/slide_001.jpg, .../slides/slide_002.jp
    | `-env:UserInstallation=...` | Use a separate settings folder for this run. Two LibreOffice copies sharing one settings folder can fail, so this is what makes running two at a time safe |
    | `--convert-to pdf` | Save as PDF, one page per slide |
 
-   The code runs it with `subprocess.run(..., check=True)`. `subprocess` runs
-   another program, and `check=True` raises an error if that program fails.
+   The code runs it with `run_command()` (see 5.12a), with a limit of 10
+   minutes. If LibreOffice freezes, it's stopped, and if it fails, its own error
+   message is shown.
 3. **Check the PDF exists.** If not, it stops with "LibreOffice did not create the
    expected PDF".
 4. **Turn each PDF page into a JPG** with PyMuPDF:
@@ -1299,9 +1304,8 @@ image paths, in slide order: `[.../slides/slide_001.jpg, .../slides/slide_002.jp
   still image of its final state.
 - LibreOffice draws the slides, not PowerPoint, so fonts and layouts can look
   slightly different.
-- If LibreOffice freezes, the run waits forever, because there is no time limit
-  (P30). If it fails, the error only says the command "returned non-zero exit
-  status". LibreOffice's own message isn't shown or logged (P31).
+- LibreOffice has a time limit, and its error messages are shown (fixes P30
+  and P31; see 5.12a).
 
 ### 5.12 `find_soffice()` and `find_ffmpeg()`
 
@@ -1326,6 +1330,77 @@ The `PATH` is the list of folders the terminal searches when you type a
 program's name.
 
 **`find_ffmpeg()`** only searches the `PATH`.
+
+### 5.12a `run_command()`
+
+**Purpose:** runs an outside program (LibreOffice, FFmpeg or FFprobe) with a time
+limit, and makes its failures easy to understand.
+
+**Called by:** `render_slides()`, `probe_duration()` and `build_video()`. Every
+outside program in the project is run through it.
+
+**Input:**
+
+| Parameter | Meaning |
+|---|---|
+| `cmd` | The command, as a list: `[program, option, option, ...]` |
+| `description` | What is being done, for error messages, such as `"LibreOffice converting MyFile.pptx to PDF"` |
+| `timeout` | The time limit, in seconds |
+
+**Output:** the program's result, with its printed output in `.stdout`. If
+anything goes wrong, it raises `RuntimeError`.
+
+**Time limits**
+
+They're set at the top of `ppt_youtube_agent.py` and are generous; each step
+normally takes seconds:
+
+| Constant | Value | Used for |
+|---|---|---|
+| `LIBREOFFICE_TIMEOUT` | 10 minutes | Presentation to PDF |
+| `FFMPEG_CLIP_TIMEOUT` | 5 minutes | One clip per slide |
+| `FFMPEG_JOIN_TIMEOUT` | 10 minutes | Joining the clips |
+| `QUICK_COMMAND_TIMEOUT` | 1 minute | FFprobe, and the thumbnail |
+
+**Steps**
+
+1. **Start the program in its own process group.** A process group is a family:
+   the program plus any helper processes it starts. On Mac and Linux this is
+   `start_new_session=True`; on Windows it's `CREATE_NEW_PROCESS_GROUP`.
+2. **Wait for it, up to the time limit**, with `process.communicate(timeout=...)`,
+   which also collects what it printed.
+3. **If it runs too long**, stop the whole family with `_stop_process_tree()`:
+   `os.killpg()` on Mac and Linux, `taskkill /T` on Windows. Then raise
+   `RuntimeError`, for example: *"LibreOffice converting MyFile.pptx to PDF took
+   longer than 600 seconds and was stopped."*
+4. **If it fails**, raise `RuntimeError` with the last 3 lines of its error output,
+   found by `_last_lines()`, for example: *"FFmpeg making the clip for slide 1
+   failed (exit code 254): ... Error opening input file ... No such file or
+   directory"*.
+5. Otherwise return the result.
+
+**Why stop the whole family?** LibreOffice can start a helper process of its own.
+Python's built-in time limit only stops the program it started, which can leave
+the helper running in the background.
+
+**Why it matters:** a batch holds the batch lock (5.5a) until it ends. Without
+time limits, one frozen program would keep the lock forever, and every later
+batch, n8n call and upload would only get "busy".
+
+When a step fails or is stopped, the error goes up to `process_next()`. That
+presentation is marked `failed` and moved to `failed/` with the message, and the
+batch carries on with the others.
+
+**Tested**
+
+| Test | Result |
+|---|---|
+| A program that freezes and starts a helper, with a 2-second limit | Stopped after 2.0 s, and its helper was stopped too |
+| A program that fails with "Error: disk full" | The error included "Error: disk full" |
+| Real FFmpeg with a missing input file | The error included "Error opening input file ... No such file or directory" |
+| A batch of two presentations, LibreOffice frozen on one (3-second limit) | The frozen one failed with the time-limit message and its helper was stopped; the other got its video; the lock was free afterwards |
+
+The Windows branch hasn't been tested, as it can only run on Windows.
 
 ### 5.13 `build_video()`
 
@@ -1442,8 +1517,8 @@ and saves it as `<name>_thumbnail.jpg`.
 - A file name containing an apostrophe, such as `Saksham's Deck.pptx`, would
   probably break the clip list in Stage 3, because `'` marks the start and end of
   each path there (P35, not tested).
-- Like `render_slides()`, FFmpeg has no time limit and its error messages aren't
-  shown (P30, P31).
+- Every FFmpeg step has a time limit, and its error messages are shown (fixes
+  P30 and P31; see 5.12a).
 - Leftover code: the `pptx_path` parameter isn't used, and a commented-out test
   line, `# raise RuntimeError("TEST: ...")`, is still in the function (P37).
 
@@ -1549,8 +1624,8 @@ refer to it.
 | P27 | A presentation with a hidden slide always failed with `Slide/image count mismatch` (tested) | `extract_slide_scripts()`, `is_hidden_slide()` | Fixed |
 | P28 | Text in tables and grouped shapes isn't read when a slide has no notes | `extract_slide_scripts()` | Open |
 | P29 | Bullet points without full stops run together when spoken, with no pause | `clean_text()` | Open |
-| P30 | LibreOffice and FFmpeg have no time limit, so if one freezes, the run waits forever | `render_slides()`, `build_video()` | Open |
-| P31 | When LibreOffice or FFmpeg fails, its own error message isn't shown or logged | `render_slides()`, `build_video()` | Open |
+| P30 | LibreOffice and FFmpeg had no time limit, so if one froze, the run waited forever while holding the batch lock | `run_command()` | Fixed |
+| P31 | When LibreOffice or FFmpeg failed, its own error message wasn't shown or logged | `run_command()` | Fixed |
 | P32 | Slide images are 1728 × 972 and are enlarged to 1920 × 1080, which makes text slightly soft (checked) | `render_slides()` | Open |
 | P33 | Text-to-speech has no retry, so a brief network problem fails the whole video | `make_tts()` | Open |
 | P34 | There is no pause between slides | `build_video()` | Open |
