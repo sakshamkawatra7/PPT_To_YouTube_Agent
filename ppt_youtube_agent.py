@@ -27,8 +27,112 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.readonly",  # read channel name, used by --auth to confirm login
 ]
 
+# Every setting config.json may contain. Anything else is probably a
+# misspelling, which would otherwise be ignored without a word.
+KNOWN_SETTINGS = {
+    "input_dir", "work_dir", "output_dir",
+    "voice", "rate", "volume", "max_script_chars_per_slide",
+    "video_width", "video_height", "fps",
+    "youtube_privacy", "youtube_category_id", "youtube_language",
+    "youtube_tags", "channel_description_suffix",
+    "made_for_kids", "contains_synthetic_media",
+    "delete_input_after_success", "max_workers",
+}
+
+YOUTUBE_PRIVACY_VALUES = ("private", "unlisted", "public")
+
+# Unknown settings already warned about, so a server retrying every few
+# seconds doesn't repeat the same warning.
+_warned_unknown_settings: set[str] = set()
+
+
+def check_config(cfg: dict) -> list[str]:
+    """
+    Check the settings in config.json.
+
+    Returns a list of problems, one sentence each; empty if all is well.
+    Settings that are left out are fine: the code has a default for
+    each of them, except the three folders, which are required.
+    """
+    problems = []
+
+    def is_int(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    for key in ("input_dir", "work_dir", "output_dir"):
+        if not isinstance(cfg.get(key), str) or not cfg.get(key).strip():
+            problems.append(f'"{key}" is required and must be a folder name, such as "{key.split("_")[0]}".')
+
+    privacy = cfg.get("youtube_privacy", "private")
+    if privacy not in YOUTUBE_PRIVACY_VALUES:
+        problems.append(
+            f'"youtube_privacy" is {privacy!r}; it must be one of: '
+            + ", ".join(YOUTUBE_PRIVACY_VALUES) + "."
+        )
+
+    for key in ("max_workers", "fps", "max_script_chars_per_slide"):
+        if key in cfg and (not is_int(cfg[key]) or cfg[key] < 1):
+            problems.append(f'"{key}" is {cfg[key]!r}; it must be a whole number of at least 1.')
+
+    for key in ("video_width", "video_height"):
+        if key in cfg and (not is_int(cfg[key]) or cfg[key] < 2 or cfg[key] % 2):
+            problems.append(
+                f'"{key}" is {cfg[key]!r}; it must be an even whole number, '
+                "such as 1920 or 1080 (the video format needs even sizes)."
+            )
+
+    for key in ("rate", "volume"):
+        if key in cfg and not (isinstance(cfg[key], str) and re.fullmatch(r"[+-]\d+%", cfg[key])):
+            problems.append(f'"{key}" is {cfg[key]!r}; it must look like "+0%", "+10%" or "-10%".')
+
+    for key in ("made_for_kids", "contains_synthetic_media", "delete_input_after_success"):
+        if key in cfg and not isinstance(cfg[key], bool):
+            problems.append(f'"{key}" is {cfg[key]!r}; it must be true or false (without quotes).')
+
+    for key in ("voice", "youtube_language", "channel_description_suffix"):
+        if key in cfg and not isinstance(cfg[key], str):
+            problems.append(f'"{key}" is {cfg[key]!r}; it must be text in quotes.')
+
+    if "youtube_category_id" in cfg and not str(cfg["youtube_category_id"]).isdigit():
+        problems.append(f'"youtube_category_id" is {cfg["youtube_category_id"]!r}; it must be a number, such as "27".')
+
+    if "youtube_tags" in cfg and not (
+        isinstance(cfg["youtube_tags"], list) and all(isinstance(t, str) for t in cfg["youtube_tags"])
+    ):
+        problems.append('"youtube_tags" must be a list of words in quotes, such as ["education", "learning"].')
+
+    return problems
+
+
 def load_config():
-    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    """
+    Read config.json, check it, and turn the folder settings into full paths.
+
+    Unknown setting names are logged as warnings. Wrong values stop the
+    program with a ValueError that lists every problem found.
+    """
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"config.json is not valid JSON: {exc.msg} at line {exc.lineno}, "
+            f"column {exc.colno}. Check for a missing comma or quote."
+        ) from exc
+
+    for key in sorted(set(cfg) - KNOWN_SETTINGS - _warned_unknown_settings):
+        logging.warning(
+            'config.json has an unknown setting "%s". It is ignored. '
+            "Check its spelling.",
+            key,
+        )
+        _warned_unknown_settings.add(key)
+
+    problems = check_config(cfg)
+    if problems:
+        raise ValueError(
+            "config.json has a problem:\n- " + "\n- ".join(problems)
+        )
+
     for key in ("input_dir", "work_dir", "output_dir"):
         cfg[key] = str((BASE / cfg[key]).resolve())
     return cfg
@@ -443,7 +547,7 @@ def upload_to_youtube(video_path: Path, cfg: dict, title: str | None = None):
             "defaultLanguage": cfg.get("youtube_language", "en")
         },
         "status": {
-            "privacyStatus": cfg.get("youtube_privacy", "public"),
+            "privacyStatus": cfg.get("youtube_privacy", "private"),
             "selfDeclaredMadeForKids": bool(cfg.get("made_for_kids", False)),
             "containsSyntheticMedia": bool(cfg.get("contains_synthetic_media", False))
         }
@@ -600,16 +704,32 @@ def batch_lock(lock_path: Path):
         lock_file.close()
 
 
-def process_next(upload=False, max_workers=2, log_busy=True):
+def save_youtube_url(video: Path, youtube_url: str) -> None:
+    """Save the YouTube link next to the video, as <name>_youtube_url.txt."""
+    url_file = video.parent / f"{video.stem}_youtube_url.txt"
+    try:
+        url_file.write_text(f"{youtube_url}\n", encoding="utf-8")
+    except OSError:
+        logging.exception(
+            "Video uploaded successfully, but URL file could not be saved: %s",
+            url_file,
+        )
+
+
+def process_next(upload=False, max_workers=None, log_busy=True):
     """
     Process every presentation waiting in input_ppt, unless another
     batch is already running.
 
+    max_workers defaults to the "max_workers" setting in config.json.
     Set log_busy=False to skip the "already running" warning, for
     callers that retry and log their own message.
     """
     cfg = load_config()
     setup_logging()
+
+    if max_workers is None:
+        max_workers = cfg.get("max_workers", 2)
 
     lock_path = Path(cfg["work_dir"]) / "process_next.lock"
 
@@ -875,21 +995,7 @@ def _process_batch(cfg, upload, max_workers):
                     break
 
             # Save the URL locally as a separate operation.
-            url_file = (
-                item["video"].parent
-                / f"{item['video'].stem}_youtube_url.txt"
-            )
-
-            try:
-                url_file.write_text(
-                    f"{youtube_url}\n",
-                    encoding="utf-8",
-                )
-            except OSError:
-                logging.exception(
-                    "Video uploaded successfully, but URL file could not be saved: %s",
-                    url_file,
-                )
+            save_youtube_url(item["video"], youtube_url)
 
             logging.info(
                 "Successfully uploaded %s: %s",
@@ -927,35 +1033,42 @@ def main():
     upload_group.add_argument(
         "--upload",
         action="store_true",
-        help="Upload generated videos to YouTube",
+        help="Upload the videos to YouTube (with --process-next or --input)",
     )
 
     upload_group.add_argument(
         "--no-upload",
         action="store_true",
-        help="Do not upload videos (default)",
+        help="Don't upload. This is the default; the option exists so "
+             "scripts can say so explicitly",
     )
     parser.add_argument("--auth", action="store_true", help="Authenticate the YouTube channel")
     parser.add_argument("--process-next", action="store_true", help="Process all .pptx files in input_ppt")
     args = parser.parse_args()
     setup_logging()
-    cfg = load_config()
-    if args.auth:
-        authenticate()
-    elif args.input:
-        result = process_pptx(Path(args.input), cfg)
-        print(json.dumps(result, indent=2))
-    elif args.process_next:
-        max_workers = int(cfg.get("max_workers", 2))
 
-        result = process_next(
-            upload=args.upload,
-            max_workers=max_workers,
-        )
-
-        print(json.dumps(result, indent=2))
-    else:
-        parser.print_help()
+    # Log any error before stopping, so it is in logs/agent.log as well
+    # as on screen.
+    try:
+        cfg = load_config()
+        if args.auth:
+            authenticate()
+        elif args.input:
+            result = process_pptx(Path(args.input), cfg)
+            if args.upload:
+                video = Path(result["video"])
+                video_id = upload_to_youtube(video, cfg)
+                result["youtube_url"] = f"https://www.youtube.com/watch?v={video_id}"
+                save_youtube_url(video, result["youtube_url"])
+            print(json.dumps(result, indent=2))
+        elif args.process_next:
+            result = process_next(upload=args.upload)
+            print(json.dumps(result, indent=2))
+        else:
+            parser.print_help()
+    except Exception:
+        logging.exception("Stopped because of an error.")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

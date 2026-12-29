@@ -5,8 +5,9 @@ from ppt_youtube_agent import load_config, process_next, setup_logging, validate
 import job_registry
 
 app = FastAPI(title="PPT-to-YouTube Agent", version="1.0")
-cfg = load_config()
+# Logging first, so any config.json warnings are written to the log.
 setup_logging()
+cfg = load_config()
 job_registry.initialize_database()
 
 @app.get("/health")
