@@ -11,6 +11,7 @@ from pptx.exc import PackageNotFoundError
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from google_auth_oauthlib.flow import InstalledAppFlow
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -298,21 +299,53 @@ def build_video(pptx_path: Path, scripts: list[str], slide_images: list[Path], w
                     "-frames:v", "1", str(thumb)], check=True, capture_output=True, text=True)
     return out_mp4
 
-def youtube_service():
+def youtube_service(interactive: bool = False):
+    """
+    Return a YouTube API client using the saved login in token.json.
+
+    If the saved login is missing, unreadable, expired or revoked:
+    - interactive=True (used by --auth) opens the browser to sign in
+      again and saves the new login;
+    - interactive=False (used for uploads) stops with a clear message,
+      because nobody may be at the computer to sign in.
+    """
     creds_path = BASE / "credentials.json"
     token_path = BASE / "token.json"
     if not creds_path.exists():
         raise FileNotFoundError("credentials.json missing. Follow README OAuth setup and run --auth.")
+
     creds = None
     if token_path.exists():
-        creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
+        try:
+            creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+        except ValueError:
+            # Covers an empty or damaged file (JSONDecodeError is a ValueError).
+            logging.warning("Saved YouTube login in token.json is unreadable.")
+
+    if creds and creds.valid:
+        return build("youtube", "v3", credentials=creds)
+
+    if creds and creds.expired and creds.refresh_token:
+        try:
             creds.refresh(Request())
-        else:
-            flow = InstalledAppFlow.from_client_secrets_file(str(creds_path), SCOPES)
-            creds = flow.run_local_server(port=0)
-        token_path.write_text(creds.to_json(), encoding="utf-8")
+        except RefreshError:
+            # Google refused to renew it: expired (every 7 days while the
+            # app is in Testing mode) or access was removed.
+            logging.warning("Saved YouTube login has expired or been revoked.")
+            creds = None
+
+    if not creds or not creds.valid:
+        if not interactive:
+            raise RuntimeError(
+                "YouTube login is missing or has expired. Sign in again with "
+                "./authenticate_youtube.sh (or: python ppt_youtube_agent.py --auth), "
+                "then retry."
+            )
+        logging.info("Opening the browser to sign in to YouTube.")
+        flow = InstalledAppFlow.from_client_secrets_file(str(creds_path), SCOPES)
+        creds = flow.run_local_server(port=0)
+
+    token_path.write_text(creds.to_json(), encoding="utf-8")
     return build("youtube", "v3", credentials=creds)
 
 def upload_to_youtube(video_path: Path, cfg: dict, title: str | None = None):
@@ -443,7 +476,7 @@ def process_pptx(pptx_path: Path, cfg: dict):
     }
 
 def authenticate():
-    svc = youtube_service()
+    svc = youtube_service(interactive=True)
     channels = svc.channels().list(part="snippet", mine=True).execute()
     items = channels.get("items", [])
     if not items:
