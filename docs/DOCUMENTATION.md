@@ -438,6 +438,7 @@ main()
 process_pptx()                     makes one video   (5.6)
 ├── validate_pptx()                                  (5.7)
 ├── extract_slide_scripts()                          (5.8)
+│   ├── is_hidden_slide()                            (5.8a)
 │   ├── get_slide_notes()                            (5.9)
 │   └── clean_text()                                 (5.10)
 ├── render_slides()                                  (5.11)
@@ -460,6 +461,7 @@ process_pptx()                     makes one video   (5.6)
 - 5.6 [`process_pptx()`](#56-process_pptx)
 - 5.7 [`validate_pptx()`](#57-validate_pptx)
 - 5.8 [`extract_slide_scripts()`](#58-extract_slide_scripts)
+- 5.8a [`is_hidden_slide()`](#58a-is_hidden_slide)
 - 5.9 [`get_slide_notes()`](#59-get_slide_notes)
 - 5.10 [`clean_text()`](#510-clean_text)
 - 5.11 [`render_slides()`](#511-render_slides)
@@ -1038,10 +1040,10 @@ anything goes wrong, it raises an error, which its caller handles.
 - The output folder is named after the file name only. Processing a different
   presentation with the same file name **replaces** the earlier video without a
   warning (P26).
-- **Hidden slides break the count check.** The script list includes hidden
-  slides, but LibreOffice doesn't make images of them. A deck with one hidden
-  slide fails with `Slide/image count mismatch` (P27). This was tested: 3
-  slides with 1 hidden gave 3 scripts and 2 images.
+- **Hidden slides are left out of the video** (fixes P27). LibreOffice doesn't
+  make images of hidden slides, so `extract_slide_scripts()` skips them too, and
+  the scripts and images still match one to one. Before this fix, a deck with
+  one hidden slide always failed with `Slide/image count mismatch`.
 
 ### 5.7 `validate_pptx()`
 
@@ -1074,16 +1076,19 @@ raises an error.
 
 **Called by:** `process_pptx()`.
 
-**Calls:** `get_slide_notes()`, `clean_text()`.
+**Calls:** `is_hidden_slide()`, `get_slide_notes()`, `clean_text()`.
 
-**Input:** `pptx_path`, `cfg`. **Output:** a list with one text per slide, in
-slide order: `["text for slide 1", "text for slide 2", ...]`.
+**Input:** `pptx_path`, `cfg`. **Output:** a list with one text per **visible**
+slide, in slide order: `["text for slide 1", "text for slide 3", ...]`.
 
 **Steps**
 
 1. Open the presentation with `python-pptx`. `prs.slides` gives the slides in
    the order they appear in the presentation.
-2. For each slide, numbered from 1, choose the text in this order:
+2. **Skip hidden slides.** For each slide, numbered from 1, check
+   `is_hidden_slide()`. If it's hidden, log `Skipping hidden slide N.` and move
+   on to the next slide.
+3. For each visible slide, choose the text in this order:
 
    | Priority | Source | Example |
    |---|---|---|
@@ -1091,9 +1096,11 @@ slide order: `["text for slide 1", "text for slide 2", ...]`.
    | 2 | The slide's **visible text**, from every shape that holds text | Title and bullet points |
    | 3 | The words **"Slide N."** | When the slide has no text at all |
 
-3. If the text is longer than `max_script_chars_per_slide` (5000), cut it to that
+4. If the text is longer than `max_script_chars_per_slide` (5000), cut it to that
    length and log a warning.
-4. Return the list.
+5. If no slides are left (the deck is empty, or every slide is hidden), raise
+   `ValueError`: "... has no visible slides. There is nothing to make a video
+   from." Otherwise return the list.
 
 **Notes**
 - **Speaker notes give the best result.** Visible text is usually short bullet
@@ -1104,6 +1111,41 @@ slide order: `["text for slide 1", "text for slide 2", ...]`.
   don't count as text boxes (P28).
 - Text that is too long is cut at exactly 5000 characters, which can be in the
   middle of a word.
+- In "Slide N.", N is the slide's number **in the deck**, counting hidden
+  slides, so it matches what PowerPoint shows.
+
+### 5.8a `is_hidden_slide()`
+
+**Purpose:** tells whether a slide is hidden in PowerPoint.
+
+**Called by:** `extract_slide_scripts()`, once per slide.
+
+**Input:** `slide`. **Output:** `True` if the slide is hidden, otherwise `False`.
+
+```python
+return slide._element.get("show") in ("0", "false")
+```
+
+When you hide a slide in PowerPoint (right-click it, then **Hide Slide**), it
+adds `show="0"` to that slide's XML. `slide._element` is the slide's XML, and
+`.get("show")` reads that mark. A visible slide has no mark at all, so it gives
+`None`. XML allows `"false"` as well as `"0"`, so both are checked.
+
+LibreOffice uses the same mark to leave a slide out of the PDF. That's why the
+scripts and images always match.
+
+**Notes**
+- `python-pptx` has no public way to read this mark, so the code uses
+  `_element`. The `_` means it's an internal part of the library, which could
+  change in a future version.
+
+**Tested**
+
+| Test | Result |
+|---|---|
+| Slides A, B (hidden), C, where C has no notes | Scripts `["Notes for A", "Title C"]`, 2 images, video made. Image 2 shows C, with C's narration and subtitle |
+| Every slide hidden | Stops at once with "... has no visible slides" |
+| `Renewable_Energy_Basics_Test.pptx` (no hidden slides) | Scripts identical to before |
 
 ### 5.9 `get_slide_notes()`
 
@@ -1484,7 +1526,7 @@ refer to it.
 | P24 | The YouTube link is saved in a text file, but not in `jobs.db` | `process_next()` | Open |
 | P25 | The `work/` folder is never cleaned up, so it keeps growing | `process_pptx()` | Open |
 | P26 | A different presentation with the same file name replaces the earlier video without a warning | `process_pptx()` | Open |
-| P27 | A presentation with a hidden slide always fails with `Slide/image count mismatch` (tested) | `process_pptx()` | Open |
+| P27 | A presentation with a hidden slide always failed with `Slide/image count mismatch` (tested) | `extract_slide_scripts()`, `is_hidden_slide()` | Fixed |
 | P28 | Text in tables and grouped shapes isn't read when a slide has no notes | `extract_slide_scripts()` | Open |
 | P29 | Bullet points without full stops run together when spoken, with no pause | `clean_text()` | Open |
 | P30 | LibreOffice and FFmpeg have no time limit, so if one freezes, the run waits forever | `render_slides()`, `build_video()` | Open |
