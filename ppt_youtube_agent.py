@@ -54,10 +54,25 @@ def get_slide_notes(slide) -> str:
         return ""
     return clean_text(notes_frame.text)
 
+def is_hidden_slide(slide) -> bool:
+    """
+    Return True if the slide is hidden in PowerPoint.
+
+    PowerPoint marks a hidden slide with show="0" on its <p:sld> element.
+    LibreOffice leaves these slides out of the PDF, so they must be left
+    out of the scripts too, or the scripts and images won't match.
+    """
+    return slide._element.get("show") in ("0", "false")
+
+
 def extract_slide_scripts(pptx_path: Path, cfg: dict) -> list[str]:
     prs = Presentation(str(pptx_path))
     scripts = []
     for idx, slide in enumerate(prs.slides, start=1):
+        if is_hidden_slide(slide):
+            logging.info("Skipping hidden slide %s.", idx)
+            continue
+
         script = get_slide_notes(slide)
         if not script:
             bits = []
@@ -74,6 +89,13 @@ def extract_slide_scripts(pptx_path: Path, cfg: dict) -> list[str]:
             logging.warning("Slide %s script clipped to %s characters.", idx, limit)
             script = script[:limit]
         scripts.append(script)
+
+    if not scripts:
+        raise ValueError(
+            f"{pptx_path.name} has no visible slides. "
+            "There is nothing to make a video from."
+        )
+
     return scripts
 
 
