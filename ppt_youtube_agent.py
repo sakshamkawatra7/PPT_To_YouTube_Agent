@@ -1423,10 +1423,13 @@ def main():
         if args.auth:
             authenticate()
         elif args.input:
+            # Check the login before making the video, so an expired login
+            # stops the run at once instead of after the video is made.
+            youtube = youtube_service() if args.upload else None
             result = process_pptx(Path(args.input), cfg)
             if args.upload:
                 video = Path(result["video"])
-                video_id = upload_to_youtube(video, cfg)
+                video_id = upload_to_youtube(video, cfg, youtube=youtube)
                 result["youtube_url"] = f"https://www.youtube.com/watch?v={video_id}"
                 save_youtube_url(video, result["youtube_url"])
             print(json.dumps(result, indent=2))
