@@ -8,6 +8,7 @@ import edge_tts
 import asyncio
 from pptx import Presentation
 from pptx.exc import PackageNotFoundError
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
@@ -38,6 +39,7 @@ KNOWN_SETTINGS = {
     "youtube_tags", "channel_description_suffix",
     "made_for_kids", "contains_synthetic_media",
     "delete_input_after_success", "max_workers", "auto_upload",
+    "slide_pause_seconds",
 }
 
 YOUTUBE_PRIVACY_VALUES = ("private", "unlisted", "public")
@@ -93,6 +95,10 @@ def check_config(cfg: dict) -> list[str]:
     for key in ("voice", "youtube_language", "channel_description_suffix"):
         if key in cfg and not isinstance(cfg[key], str):
             problems.append(f'"{key}" is {cfg[key]!r}; it must be text in quotes.')
+
+    pause = cfg.get("slide_pause_seconds", 0.5)
+    if not (isinstance(pause, (int, float)) and not isinstance(pause, bool) and 0 <= pause <= 10):
+        problems.append(f'"slide_pause_seconds" is {pause!r}; it must be a number from 0 to 10, such as 0.5.')
 
     if "youtube_category_id" in cfg and not str(cfg["youtube_category_id"]).isdigit():
         problems.append(f'"youtube_category_id" is {cfg["youtube_category_id"]!r}; it must be a number, such as "27".')
@@ -151,6 +157,62 @@ def setup_logging():
 def clean_text(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
+
+# A line ending in one of these already has a natural pause or continues.
+_LINE_END_PUNCTUATION = ".!?:;,…"
+# Bullet characters typed at the start of a line, which shouldn't be spoken.
+_TYPED_BULLET = re.compile(r"^[•▪‣◦●○■□➢►\-–—*]+\s+")
+
+
+def text_to_script(text: str) -> str:
+    """
+    Turn text with one item per line (bullet points, notes) into one
+    line for the narration.
+
+    A line that doesn't end with punctuation gets a full stop when the
+    next line starts a new item (a capital letter or a number), so
+    bullet points are spoken as separate sentences with a pause between
+    them. A line followed by a lowercase word is treated as a sentence
+    that just wraps, and is left alone.
+    """
+    lines = []
+    for line in re.split(r"[\n\v\r]+", text or ""):
+        line = clean_text(_TYPED_BULLET.sub("", clean_text(line)))
+        if line:
+            lines.append(line)
+
+    for i, line in enumerate(lines):
+        next_line = lines[i + 1] if i + 1 < len(lines) else None
+        starts_new_item = next_line is None or next_line[0].isupper() or next_line[0].isdigit()
+        if starts_new_item and line[-1] not in _LINE_END_PUNCTUATION:
+            lines[i] = line + "."
+
+    return " ".join(lines)
+
+
+def shape_texts(shapes):
+    """
+    Yield the text of every shape, one string per shape, including text
+    inside grouped shapes and tables. A table gives one line per row,
+    with its cells separated by commas.
+    """
+    for shape in shapes:
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            yield from shape_texts(shape.shapes)
+        elif getattr(shape, "has_table", False) and shape.has_table:
+            rows = []
+            for row in shape.table.rows:
+                cells = [clean_text(cell.text) for cell in row.cells]
+                cells = [cell for cell in cells if cell]
+                if cells:
+                    rows.append(", ".join(cells))
+            if rows:
+                yield "\n".join(rows)
+        elif getattr(shape, "has_text_frame", False) and shape.has_text_frame:
+            if shape.text.strip():
+                yield shape.text
+
+
 def get_slide_notes(slide) -> str:
     """Return the speaker notes of one slide, or "" if it has none."""
     if not slide.has_notes_slide:
@@ -158,7 +220,7 @@ def get_slide_notes(slide) -> str:
     notes_frame = slide.notes_slide.notes_text_frame
     if notes_frame is None:
         return ""
-    return clean_text(notes_frame.text)
+    return text_to_script(notes_frame.text)
 
 def is_hidden_slide(slide) -> bool:
     """
@@ -181,13 +243,11 @@ def extract_slide_scripts(pptx_path: Path, cfg: dict) -> list[str]:
 
         script = get_slide_notes(slide)
         if not script:
-            bits = []
-            for shape in slide.shapes:
-                if getattr(shape, "has_text_frame", False):
-                    t = clean_text(shape.text)
-                    if t:
-                        bits.append(t)
-            script = clean_text(" ".join(bits))
+            # Each shape (title, text box, table) is its own item, so it
+            # ends with a pause too.
+            script = " ".join(
+                text_to_script(text) for text in shape_texts(slide.shapes)
+            ).strip()
         if not script:
             script = f"Slide {idx}."
         limit = int(cfg.get("max_script_chars_per_slide", 5000))
@@ -314,7 +374,7 @@ def run_command(cmd: list[str], description: str, timeout: int) -> subprocess.Co
     return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
 
 
-def render_slides(pptx_path: Path, work: Path) -> list[Path]:
+def render_slides(pptx_path: Path, work: Path, width: int = 1920, height: int = 1080) -> list[Path]:
     pdf_dir = work / "pdf"
     img_dir = work / "slides"
     profile_dir = work / "libreoffice_profile"
@@ -361,8 +421,13 @@ def render_slides(pptx_path: Path, work: Path) -> list[Path]:
 
     try:
         for i, page in enumerate(doc):
+            # Draw each slide at the size it will have in the video, so
+            # FFmpeg doesn't have to enlarge it (which makes text soft).
+            # A 16:9 slide fills width x height exactly; any other shape
+            # fills as much as fits, and FFmpeg adds bars.
+            zoom = min(width / page.rect.width, height / page.rect.height)
             pix = page.get_pixmap(
-                matrix=pymupdf.Matrix(1.8, 1.8),
+                matrix=pymupdf.Matrix(zoom, zoom),
                 alpha=False,
             )
 
@@ -384,6 +449,38 @@ async def make_tts(text: str, out_file: Path, cfg: dict):
         volume=cfg.get("volume", "+0%"),
     )
     await communicate.save(str(out_file))
+
+
+# Text-to-speech uses an online service, so a short network problem can
+# make one try fail. Each try may take up to TTS_TIMEOUT seconds; after
+# a failure, wait TTS_RETRY_WAITS[n] seconds before the next try.
+TTS_TIMEOUT = 120
+TTS_RETRY_WAITS = (2, 5)
+
+
+def make_tts_with_retry(text: str, out_file: Path, cfg: dict, label: str) -> None:
+    """Run make_tts(), trying again after a failure. Raises the last error."""
+    attempts = len(TTS_RETRY_WAITS) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            asyncio.run(asyncio.wait_for(make_tts(text, out_file, cfg), TTS_TIMEOUT))
+            if out_file.is_file() and out_file.stat().st_size > 0:
+                return
+            raise RuntimeError("the speech service returned no audio")
+        except Exception as exc:
+            out_file.unlink(missing_ok=True)
+            if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+                exc = RuntimeError(f"no answer within {TTS_TIMEOUT} seconds")
+            if attempt == attempts:
+                raise RuntimeError(
+                    f"Text-to-speech failed for {label} after {attempts} tries: {exc}"
+                ) from exc
+            wait = TTS_RETRY_WAITS[attempt - 1]
+            logging.warning(
+                "Text-to-speech failed for %s (try %s of %s): %s. Trying again in %s s.",
+                label, attempt, attempts, exc, wait,
+            )
+            time.sleep(wait)
 
 
 def probe_duration(ffmpeg: str, audio_path: Path) -> float:
@@ -425,6 +522,55 @@ def srt_time(seconds: float) -> str:
     s, ms = divmod(rem, 1000)
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
+# Longest subtitle shown at once, in characters (about two lines).
+SUBTITLE_MAX_CHARS = 84
+
+
+def subtitle_pieces(script: str) -> list[str]:
+    """
+    Split a slide's narration into subtitles: one per sentence, and a
+    sentence longer than SUBTITLE_MAX_CHARS into roughly equal parts,
+    split between words.
+    """
+    pieces = []
+    for sentence in re.split(r"(?<=[.!?…])\s+", clean_text(script)):
+        if not sentence:
+            continue
+        words = sentence.split(" ")
+        parts = -(-len(sentence) // SUBTITLE_MAX_CHARS)  # rounded up
+        target = len(sentence) / parts
+        current = ""
+        for word in words:
+            if current and len(current) + 1 + len(word) > target * 1.15:
+                pieces.append(current)
+                current = word
+            else:
+                current = f"{current} {word}" if current else word
+        if current:
+            pieces.append(current)
+    return pieces or [clean_text(script)]
+
+
+def subtitle_cues(scripts: list[str], durations: list[float], pause: float) -> list[tuple[float, float, str]]:
+    """
+    Time the subtitles. Each slide's narration time is shared between
+    its pieces by their length; the pause after a slide has no subtitle.
+    Returns (start, end, text) for every subtitle.
+    """
+    cues = []
+    elapsed = 0.0
+    for script, duration in zip(scripts, durations):
+        pieces = subtitle_pieces(script)
+        total_chars = sum(len(piece) for piece in pieces) or 1
+        start = elapsed
+        for piece in pieces:
+            end = start + duration * len(piece) / total_chars
+            cues.append((start, end, piece))
+            start = end
+        elapsed += duration + pause
+    return cues
+
+
 def build_video(pptx_path: Path, scripts: list[str], slide_images: list[Path], work: Path, out_mp4: Path, cfg: dict):
     ffmpeg = find_ffmpeg()
     audio_dir = work / "audio"
@@ -437,28 +583,40 @@ def build_video(pptx_path: Path, scripts: list[str], slide_images: list[Path], w
     for i, script in enumerate(scripts, start=1):
         audio = audio_dir / f"slide_{i:03d}.mp3"
         logging.info("Generating Indian-English narration for slide %s/%s...", i, len(scripts))
-        asyncio.run(make_tts(script, audio, cfg))
+        make_tts_with_retry(script, audio, cfg, f"slide {i}")
         audio_files.append(audio)
         durations.append(probe_duration(ffmpeg, audio))
 
     width, height, fps = int(cfg.get("video_width", 1920)), int(cfg.get("video_height", 1080)), int(cfg.get("fps", 25))
+    # Silence after each slide's narration, before the next slide.
+    pause = float(cfg.get("slide_pause_seconds", 0.5))
     segment_paths = []
     for i, (image, audio, duration) in enumerate(zip(slide_images, audio_files, durations), start=1):
         segment = segment_dir / f"segment_{i:03d}.mp4"
         vf = f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        # apad adds silence after the narration; -t cuts the clip at
+        # narration + pause.
         cmd = [
             ffmpeg, "-y", "-loop", "1", "-framerate", str(fps), "-i", str(image), "-i", str(audio),
-            "-vf", vf, "-t", f"{duration:.3f}", "-r", str(fps),
+            "-vf", vf, "-af", "apad", "-t", f"{duration + pause:.3f}", "-r", str(fps),
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-c:a", "aac", "-b:a", "160k", "-pix_fmt", "yuv420p",
-            "-shortest", str(segment)
+            str(segment)
         ]
         run_command(cmd, f"FFmpeg making the clip for slide {i}", FFMPEG_CLIP_TIMEOUT)
         # raise RuntimeError("TEST: Simulated video generation failure")
         segment_paths.append(segment)
 
     concat_file = work / "concat.txt"
-    concat_file.write_text("".join(f"file '{p.as_posix()}'\n" for p in segment_paths), encoding="utf-8")
+    # The list format puts each path in single quotes. A ' inside the
+    # path must be written as '\'' (end quote, escaped quote, new quote).
+    concat_file.write_text(
+        "".join(
+            "file '" + p.as_posix().replace("'", "'\\''") + "'\n"
+            for p in segment_paths
+        ),
+        encoding="utf-8",
+    )
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     run_command(
         [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", "-movflags", "+faststart", str(out_mp4)],
@@ -466,11 +624,11 @@ def build_video(pptx_path: Path, scripts: list[str], slide_images: list[Path], w
         FFMPEG_JOIN_TIMEOUT,
     )
 
-    # Simple slide-level subtitle file, aligned to each slide's narration duration.
-    elapsed, entries = 0.0, []
-    for i, (script, duration) in enumerate(zip(scripts, durations), start=1):
-        entries.append(f"{i}\n{srt_time(elapsed)} --> {srt_time(elapsed + duration)}\n{script}\n")
-        elapsed += duration
+    # Subtitles: one per sentence, timed within each slide's narration.
+    entries = [
+        f"{n}\n{srt_time(start)} --> {srt_time(end)}\n{text}\n"
+        for n, (start, end, text) in enumerate(subtitle_cues(scripts, durations, pause), start=1)
+    ]
     out_mp4.with_suffix(".srt").write_text("\n".join(entries), encoding="utf-8")
 
     # Use the first slide as a simple 16:9 thumbnail.
@@ -607,6 +765,31 @@ def validate_pptx(pptx_path: Path) -> None:
         ) from exc
 
 
+def claim_output_folder(output_dir: Path, name: str) -> Path:
+    """
+    Create and return a new folder for a video: output_dir/name, or
+    name_2, name_3 ... if that is already taken, so an earlier video
+    with the same name is never replaced. Creating the folder is what
+    claims it, so two runs can't pick the same one.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    number = 1
+    while True:
+        folder = output_dir / (name if number == 1 else f"{name}_{number}")
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            number += 1
+            continue
+        if number > 1:
+            logging.info(
+                "%s already exists, so this video goes in %s.",
+                output_dir / name,
+                folder,
+            )
+        return folder
+
+
 def process_pptx(pptx_path: Path, cfg: dict):
     pptx_path = pptx_path.resolve()
 
@@ -625,7 +808,12 @@ def process_pptx(pptx_path: Path, cfg: dict):
         encoding="utf-8",
     )
 
-    images = render_slides(pptx_path, work)
+    images = render_slides(
+        pptx_path,
+        work,
+        int(cfg.get("video_width", 1920)),
+        int(cfg.get("video_height", 1080)),
+    )
 
     if len(images) != len(scripts):
         raise RuntimeError(
@@ -640,8 +828,7 @@ def process_pptx(pptx_path: Path, cfg: dict):
     build_video(pptx_path, scripts, images, work, temp_out, cfg)
 
     # Only create the final output folder after video generation succeeds.
-    presentation_output_dir = Path(cfg["output_dir"]) / pptx_path.stem
-    presentation_output_dir.mkdir(parents=True, exist_ok=True)
+    presentation_output_dir = claim_output_folder(Path(cfg["output_dir"]), pptx_path.stem)
 
     out = presentation_output_dir / f"{pptx_path.stem}.mp4"
 

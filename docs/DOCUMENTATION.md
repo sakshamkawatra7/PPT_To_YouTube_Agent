@@ -355,6 +355,7 @@ To see every available voice:
 | `video_width` | `1920` | Video width in pixels |
 | `video_height` | `1080` | Video height in pixels. 1920 × 1080 is Full HD |
 | `fps` | `25` | Frames per second |
+| `slide_pause_seconds` | `0.5` | Seconds of silence after each slide's narration, before the next slide. From `0` (no pause) to `10`. If left out, `0.5` is used |
 
 **YouTube**
 
@@ -515,17 +516,24 @@ process_pptx()                     makes one video   (5.6)
 ├── extract_slide_scripts()                          (5.8)
 │   ├── is_hidden_slide()                            (5.8a)
 │   ├── get_slide_notes()                            (5.9)
+│   │   └── text_to_script()                         (5.10a)
+│   ├── shape_texts()       slides without notes     (5.8b)
+│   │   └── text_to_script()                         (5.10a)
 │   └── clean_text()                                 (5.10)
 ├── render_slides()                                  (5.11)
 │   ├── find_soffice()                               (5.12)
 │   └── run_command()       LibreOffice              (5.12a)
-└── build_video()                                    (5.13)
-    ├── find_ffmpeg()                                (5.12)
-    ├── make_tts()                                   (5.14)
-    ├── probe_duration()                             (5.15)
-    │   └── run_command()   FFprobe                  (5.12a)
-    ├── run_command()       FFmpeg                   (5.12a)
-    └── srt_time()                                   (5.16)
+├── build_video()                                    (5.13)
+│   ├── find_ffmpeg()                                (5.12)
+│   ├── make_tts_with_retry()                        (5.14)
+│   │   └── make_tts()                               (5.14)
+│   ├── probe_duration()                             (5.15)
+│   │   └── run_command()   FFprobe                  (5.12a)
+│   ├── run_command()       FFmpeg                   (5.12a)
+│   ├── subtitle_cues()                              (5.13a)
+│   │   └── subtitle_pieces()                        (5.13a)
+│   └── srt_time()                                   (5.16)
+└── claim_output_folder()                            (5.6a)
 ```
 
 **Parts of this section**
@@ -537,16 +545,20 @@ process_pptx()                     makes one video   (5.6)
 - 5.5 [`process_next()`](#55-process_next)
 - 5.5a [`batch_lock()`](#55a-batch_lock)
 - 5.6 [`process_pptx()`](#56-process_pptx)
+- 5.6a [`claim_output_folder()`](#56a-claim_output_folder)
 - 5.7 [`validate_pptx()`](#57-validate_pptx)
 - 5.8 [`extract_slide_scripts()`](#58-extract_slide_scripts)
+- 5.8b [`shape_texts()`](#58b-shape_texts)
 - 5.8a [`is_hidden_slide()`](#58a-is_hidden_slide)
 - 5.9 [`get_slide_notes()`](#59-get_slide_notes)
 - 5.10 [`clean_text()`](#510-clean_text)
+- 5.10a [`text_to_script()`](#510a-text_to_script)
 - 5.11 [`render_slides()`](#511-render_slides)
 - 5.12 [`find_soffice()` and `find_ffmpeg()`](#512-find_soffice-and-find_ffmpeg)
 - 5.12a [`run_command()`](#512a-run_command)
 - 5.13 [`build_video()`](#513-build_video)
-- 5.14 [`make_tts()`](#514-make_tts)
+- 5.13a [`subtitle_pieces()` and `subtitle_cues()`](#513a-subtitle_pieces-and-subtitle_cues)
+- 5.14 [`make_tts()` and `make_tts_with_retry()`](#514-make_tts-and-make_tts_with_retry)
 - 5.15 [`probe_duration()`](#515-probe_duration)
 - 5.16 [`srt_time()`](#516-srt_time)
 - *To be written: YouTube functions, `job_registry.py`, `server.py`*
@@ -1249,7 +1261,7 @@ thumbnail.
 **Called by:** `main()` for `--input`, and `process_next()` once for each file.
 
 **Calls:** `validate_pptx()`, `extract_slide_scripts()`, `render_slides()`,
-`build_video()`.
+`build_video()`, `claim_output_folder()`.
 
 **Input:**
 
@@ -1276,17 +1288,20 @@ anything goes wrong, it raises an error, which its caller handles.
 3. **Get the text to speak** for each slide with `extract_slide_scripts()`, and
    save it as `scripts.json` in the work folder. That file is useful for
    checking exactly what will be said.
-4. **Make an image of each slide** with `render_slides()`.
+4. **Make an image of each slide** with `render_slides()`, at the video's size
+   (`video_width` × `video_height`).
 5. **Check the counts match:** there must be exactly one script per image. If
    not, it stops with `Slide/image count mismatch`.
 6. **Make the video** inside the work folder with `build_video()`. This also
    makes the `.srt` subtitles and a thumbnail.
-7. **Move the finished files** to `output_videos/<name>/`:
+7. **Move the finished files** to `output_videos/<name>/`. If that folder
+   already exists, they go in `<name>_2/`, `<name>_3/` and so on, chosen by
+   `claim_output_folder()` (5.6a):
 
    | File | Contents |
    |---|---|
    | `<name>.mp4` | The video |
-   | `<name>.srt` | Subtitles: each slide's text, timed to its narration |
+   | `<name>.srt` | Subtitles: one per sentence, timed to the narration |
    | `<name>_thumbnail.jpg` | The first slide, sized 1280 × 720 |
 
    The output folder is only created once the video exists, so a failed run
@@ -1298,13 +1313,46 @@ anything goes wrong, it raises an error, which its caller handles.
   `process_next()`.
 - The work folder is never deleted. Every run leaves its PDF, images, audio and
   video clips in `work/`, which keeps growing (P25).
-- The output folder is named after the file name only. Processing a different
-  presentation with the same file name **replaces** the earlier video without a
-  warning (P26).
+- **An earlier video is never replaced** (fixes P26). Before, the output folder
+  was always `output_videos/<name>/`, so a second presentation with the same file
+  name, or the same one made again, silently overwrote the first video.
 - **Hidden slides are left out of the video** (fixes P27). LibreOffice doesn't
   make images of hidden slides, so `extract_slide_scripts()` skips them too, and
   the scripts and images still match one to one. Before this fix, a deck with
   one hidden slide always failed with `Slide/image count mismatch`.
+
+### 5.6a `claim_output_folder()`
+
+**Purpose:** picks a new folder for a finished video, so no earlier video is
+replaced.
+
+**Called by:** `process_pptx()`, once the video is made.
+
+**Input:** `output_dir` (`output_videos/`), `name` (the file name without
+`.pptx`). **Output:** the folder, already created.
+
+```python
+number = 1
+while True:
+    folder = output_dir / (name if number == 1 else f"{name}_{number}")
+    try:
+        folder.mkdir()
+    except FileExistsError:
+        number += 1
+        continue
+    return folder
+```
+
+It tries `MyFile`, then `MyFile_2`, `MyFile_3` and so on, and uses the first one
+that doesn't exist yet. If it isn't the first, it logs which folder it used.
+
+**Notes**
+- `mkdir()` without `exist_ok` fails if the folder exists. So creating the folder
+  is the check: two runs at the same moment can't both get the same folder.
+- Only the **folder** gets the number. The video inside keeps its name,
+  `MyFile.mp4`, because the YouTube title is made from it.
+- Making the same presentation again also gives a new folder. Delete old folders
+  you don't need.
 
 ### 5.7 `validate_pptx()`
 
@@ -1337,7 +1385,8 @@ raises an error.
 
 **Called by:** `process_pptx()`.
 
-**Calls:** `is_hidden_slide()`, `get_slide_notes()`, `clean_text()`.
+**Calls:** `is_hidden_slide()`, `get_slide_notes()`, `shape_texts()`,
+`text_to_script()`.
 
 **Input:** `pptx_path`, `cfg`. **Output:** a list with one text per **visible**
 slide, in slide order: `["text for slide 1", "text for slide 3", ...]`.
@@ -1354,7 +1403,7 @@ slide, in slide order: `["text for slide 1", "text for slide 3", ...]`.
    | Priority | Source | Example |
    |---|---|---|
    | 1 | The slide's **speaker notes**, from `get_slide_notes()` | The narration you typed in the Notes pane |
-   | 2 | The slide's **visible text**, from every shape that holds text | Title and bullet points |
+   | 2 | The slide's **visible text**: every text box, table and grouped shape, from `shape_texts()`. Each one goes through `text_to_script()`, so every bullet point and table row ends with a pause | Title and bullet points |
    | 3 | The words **"Slide N."** | When the slide has no text at all |
 
 4. If the text is longer than `max_script_chars_per_slide` (5000), cut it to that
@@ -1368,12 +1417,41 @@ slide, in slide order: `["text for slide 1", "text for slide 3", ...]`.
   points, which don't sound natural when read aloud.
 - For visible text, shapes are read in the order they were added to the slide,
   which isn't always top to bottom on screen.
-- Text in **tables** and **grouped shapes** isn't read, because those shapes
-  don't count as text boxes (P28).
+- **Tables and grouped shapes are read** (fixes P28). Before, only plain text
+  boxes were, so a slide whose content was a table was read as just its title.
 - Text that is too long is cut at exactly 5000 characters, which can be in the
   middle of a word.
 - In "Slide N.", N is the slide's number **in the deck**, counting hidden
   slides, so it matches what PowerPoint shows.
+
+### 5.8b `shape_texts()`
+
+**Purpose:** collects the visible text of a slide, from every kind of shape that
+can hold text.
+
+**Called by:** `extract_slide_scripts()`, for a slide without notes.
+
+**Input:** `shapes`, a slide's shapes. **Output:** gives back one text per shape
+(it's a *generator*: `yield` hands out one value at a time).
+
+| Shape | What it gives |
+|---|---|
+| A **group** | The texts of the shapes inside it. It calls itself on the group, so groups inside groups work too |
+| A **table** | One line per row, with the cells joined by commas. Empty cells are left out |
+| A **text box** or placeholder | Its text, one line per paragraph |
+| Anything else (picture, chart) | Nothing |
+
+A table with the rows *Source / Cost* and *Solar / Low* gives:
+
+```
+Source, Cost
+Solar, Low
+```
+
+and is then spoken as "Source, Cost. Solar, Low."
+
+**Notes**
+- Text inside charts and SmartArt isn't read.
 
 ### 5.8a `is_hidden_slide()`
 
@@ -1414,7 +1492,7 @@ scripts and images always match.
 
 **Called by:** `extract_slide_scripts()`, once per slide.
 
-**Calls:** `clean_text()`.
+**Calls:** `text_to_script()`.
 
 **Input:** `slide`, one slide from `prs.slides`. **Output:** the slide's notes as
 cleaned text, or `""` if it has none.
@@ -1426,7 +1504,7 @@ def get_slide_notes(slide) -> str:
     notes_frame = slide.notes_slide.notes_text_frame
     if notes_frame is None:
         return ""
-    return clean_text(notes_frame.text)
+    return text_to_script(notes_frame.text)
 ```
 
 **Steps**
@@ -1436,8 +1514,10 @@ def get_slide_notes(slide) -> str:
    without notes would create an empty notes page.
 2. `notes_text_frame` is the text box where the notes are typed. If the notes
    page has no such box, return `""`.
-3. Clean the text with `clean_text()` and return it. A notes box containing only
-   spaces becomes `""`, so that slide falls back to its visible text.
+3. Clean the text with `text_to_script()` and return it. Notes written as
+   lines without full stops get a pause after each line, like bullet points. A
+   notes box containing only spaces becomes `""`, so that slide falls back to its
+   visible text.
 
 The notes text box only holds the notes. Slide numbers, dates, headers and
 footers are separate boxes, so they're never read.
@@ -1481,9 +1561,46 @@ return re.sub(r"\s+", " ", s or "").strip()
 
 `"Point one\n\n  Point two  "` becomes `"Point one Point two"`.
 
+`clean_text()` tidies one piece of text. To keep a pause between lines, text
+with several lines goes through `text_to_script()` (5.10a) instead, which uses
+`clean_text()` on each line.
+
+### 5.10a `text_to_script()`
+
+**Purpose:** turns text with one item per line (bullet points, notes, table
+rows) into one line to be spoken, with a pause after each item.
+
+**Called by:** `get_slide_notes()`, `extract_slide_scripts()`.
+
+**Input:** text with line breaks. **Output:** one line of text.
+
+**Steps**
+
+1. Split the text into lines. A new paragraph (`\n`) and a line break inside a
+   paragraph (`\v`, Shift+Enter in PowerPoint) both count.
+2. Clean each line, and remove a bullet character typed at its start, such as
+   `•`, `-` or `*`, so it isn't spoken. Empty lines are dropped.
+3. **Add a full stop** to a line that doesn't end with punctuation
+   (`. ! ? : ; , …`), if the next line starts with a capital letter or a number,
+   or if it's the last line. The full stop makes the voice pause.
+4. Join the lines with spaces.
+
+| Text | Spoken as |
+|---|---|
+| `Solar power` / `Wind power` | `Solar power. Wind power.` |
+| `This sentence wraps` / `onto the next line.` | `This sentence wraps onto the next line.` |
+| `• First point` / `- Second point!` | `First point. Second point!` |
+| `Welcome to the course.` | `Welcome to the course.` (unchanged) |
+
 **Notes**
-- New lines are removed, so bullet points without full stops run together
-  when spoken: "Point one Point two", with no pause (P29).
+- **Bullet points now have pauses** (fixes P29). Before, all lines were joined
+  with spaces, so bullets without full stops ran together: "Solar power Wind
+  power".
+- A line followed by one starting with a **lowercase** letter is treated as a
+  sentence that wraps onto the next line, so no full stop is added.
+- Checked on your two test decks, which have no notes: every slide now has a
+  pause between its title and each bullet point. Notes written as full sentences
+  don't change.
 
 ### 5.11 `render_slides()`
 
@@ -1493,8 +1610,8 @@ return re.sub(r"\s+", " ", s or "").strip()
 
 **Calls:** `find_soffice()`, then the programs LibreOffice and PyMuPDF.
 
-**Input:** `pptx_path`, and `work`, the run's work folder. **Output:** a list of
-image paths, in slide order: `[.../slides/slide_001.jpg, .../slides/slide_002.jpg, ...]`.
+**Input:** `pptx_path`; `work`, the run's work folder; `width` and `height`, the
+video's size (1920 × 1080 unless given). **Output:** a list of image paths, in slide order: `[.../slides/slide_001.jpg, .../slides/slide_002.jpg, ...]`.
 
 **Steps**
 
@@ -1524,19 +1641,22 @@ image paths, in slide order: `[.../slides/slide_001.jpg, .../slides/slide_002.jp
    expected PDF".
 4. **Turn each PDF page into a JPG** with PyMuPDF:
    ```python
-   pix = page.get_pixmap(matrix=pymupdf.Matrix(1.8, 1.8), alpha=False)
+   zoom = min(width / page.rect.width, height / page.rect.height)
+   pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
    pix.save(out, jpg_quality=90)
    ```
-   - `Matrix(1.8, 1.8)` draws the page at 1.8 times its normal size.
+   - `page.rect` is the page's size in points. A widescreen slide is 960 × 540
+     points, so `zoom` is 2.0 and the image is exactly **1920 × 1080**.
+   - `min(...)` makes a slide of another shape, such as 4:3, as big as fits:
+     1440 × 1080. FFmpeg then adds black bars at the sides.
    - `alpha=False` means no transparency, so the background is solid.
    - `jpg_quality=90` is high quality, out of 100.
 
 **Notes**
-- **Images are slightly smaller than the video.** A standard widescreen slide
-  (13.33 × 7.5 inches) becomes a **1728 × 972** image, which is then enlarged to
-  1920 × 1080. That makes text a little soft (P32). This was checked on your
-  `Renewable_Energy_Basics_Test.pptx`. `Matrix(2.0, 2.0)` would give exactly
-  1920 × 1080.
+- **Images are made at the video's size** (fixes P32). Before, the zoom was
+  always 1.8, so a widescreen slide became a 1728 × 972 image that FFmpeg
+  enlarged to 1920 × 1080, which made text a little soft. The zoom now follows
+  `video_width` and `video_height`.
 - Animations, transitions and embedded videos are lost. Each slide becomes one
   still image of its final state.
 - LibreOffice draws the slides, not PowerPoint, so fonts and layouts can look
@@ -1646,8 +1766,8 @@ subtitles and a thumbnail.
 
 **Called by:** `process_pptx()`.
 
-**Calls:** `find_ffmpeg()`, `make_tts()`, `probe_duration()`, `srt_time()`, then
-the program FFmpeg.
+**Calls:** `find_ffmpeg()`, `make_tts_with_retry()`, `probe_duration()`,
+`subtitle_cues()`, `srt_time()`, then the program FFmpeg.
 
 **Input:**
 
@@ -1669,13 +1789,13 @@ The function works in five stages.
 For each slide, one after another:
 
 ```python
-asyncio.run(make_tts(script, audio, cfg))      # audio/slide_001.mp3
-durations.append(probe_duration(ffmpeg, audio)) # e.g. 12.4 seconds
+make_tts_with_retry(script, audio, cfg, f"slide {i}")   # audio/slide_001.mp3
+durations.append(probe_duration(ffmpeg, audio))         # e.g. 12.4 seconds
 ```
 
-`make_tts()` is an `async` function, so it has to be started with
-`asyncio.run()`. Each slide's audio length decides how long that slide stays on
-screen.
+`make_tts_with_retry()` tries up to 3 times if the speech service fails (see
+5.14). Each slide's audio length, plus the pause, decides how long that slide
+stays on screen.
 
 #### Stage 2: Make one video clip per slide
 
@@ -1684,8 +1804,8 @@ FFmpeg combines each image with its audio:
 ```bash
 ffmpeg -y -loop 1 -framerate 25 -i slide_001.jpg -i slide_001.mp3 \
   -vf "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1" \
-  -t 12.400 -r 25 -c:v libx264 -preset veryfast -crf 23 \
-  -c:a aac -b:a 160k -pix_fmt yuv420p -shortest segments/segment_001.mp4
+  -af apad -t 12.900 -r 25 -c:v libx264 -preset veryfast -crf 23 \
+  -c:a aac -b:a 160k -pix_fmt yuv420p segments/segment_001.mp4
 ```
 
 | Part | Meaning |
@@ -1696,12 +1816,12 @@ ffmpeg -y -loop 1 -framerate 25 -i slide_001.jpg -i slide_001.mp3 \
 | `scale=...:force_original_aspect_ratio=decrease` | Resize the image to fit inside 1920 × 1080 without stretching it |
 | `pad=1920:1080:(ow-iw)/2:(oh-ih)/2` | Add black bars to fill 1920 × 1080, keeping the image centred |
 | `setsar=1` | Use square pixels, so players show the right shape |
-| `-t 12.400` | Make the clip exactly as long as the audio |
+| `-af apad` | Add silence after the end of the audio, for as long as needed |
+| `-t 12.900` | Make the clip as long as the narration (12.4 s) plus the pause (`slide_pause_seconds`, 0.5 s). Both the image and the padded audio go on for ever, so this is what ends the clip |
 | `-r 25` | 25 frames per second (`fps` setting) |
 | `-c:v libx264 -preset veryfast -crf 23` | Encode as H.264, the most compatible video format. `crf 23` is good quality; lower is better and larger |
 | `-c:a aac -b:a 160k` | Encode the audio as AAC at 160 kbit/s |
 | `-pix_fmt yuv420p` | A colour format every player supports |
-| `-shortest` | Stop when the shortest input ends |
 
 The width, height and frame rate come from `config.json`.
 
@@ -1712,6 +1832,8 @@ The width, height and frame rate come from `config.json`.
    file '/.../segments/segment_001.mp4'
    file '/.../segments/segment_002.mp4'
    ```
+   Each path is in single quotes. A `'` inside a path, as in `Sam's_Deck`, is
+   written as `'\''`: close the quote, an escaped `'`, open a new quote.
 2. Join them:
    ```bash
    ffmpeg -y -f concat -safe 0 -i concat.txt -c copy -movflags +faststart out.mp4
@@ -1726,18 +1848,28 @@ The width, height and frame rate come from `config.json`.
 
 #### Stage 4: Write the subtitles
 
-One subtitle per slide, showing that slide's whole text for as long as it is on
-screen. `srt_time()` formats the times:
+One subtitle per sentence, made by `subtitle_cues()` (5.13a). `srt_time()`
+formats the times:
 
 ```
 1
-00:00:00,000 --> 00:00:12,400
-Text spoken on slide 1
+00:00:00,000 --> 00:00:02,963
+Energy sources.
 
 2
-00:00:12,400 --> 00:00:20,900
-Text spoken on slide 2
+00:00:02,963 --> 00:00:04,148
+Solar.
+
+3
+00:00:04,148 --> 00:00:05,136
+Wind.
+
+4
+00:00:05,636 --> 00:00:06,846
+Costs.
 ```
+
+Between subtitles 3 and 4 is the 0.5-second pause, with no subtitle.
 
 #### Stage 5: Make the thumbnail
 
@@ -1745,25 +1877,67 @@ FFmpeg resizes the first slide's image to 1280 × 720, with black bars if needed
 and saves it as `<name>_thumbnail.jpg`.
 
 **Notes**
-- Slides follow each other with no pause. The next slide's narration starts the
-  moment the previous one ends (P34).
-- Each subtitle is a whole slide's text, which can be a long paragraph on screen
-  at once (P36). The subtitles and thumbnail aren't uploaded to YouTube.
+- **A pause after each slide** (fixes P34). Before, the next slide's narration
+  started the moment the previous one ended. The pause is set by
+  `slide_pause_seconds`; `0` turns it off.
+- **Subtitles are split by sentence** (fixes P36). Before, each subtitle was a
+  whole slide's text, which could be a long paragraph on screen at once.
+- The subtitles and thumbnail aren't uploaded to YouTube.
 - Narration is made one slide at a time, even though the slides don't depend on
   each other.
-- A file name containing an apostrophe, such as `Saksham's Deck.pptx`, would
-  probably break the clip list in Stage 3, because `'` marks the start and end of
-  each path there (P35, not tested).
+- **File names with an apostrophe work** (fixes P35). Tested with
+  `Sam's_Deck.pptx`: without the escaping, the `'` would end the quoted path
+  early in Stage 3.
 - Every FFmpeg step has a time limit, and its error messages are shown (fixes
   P30 and P31; see 5.12a).
 - Leftover code: the `pptx_path` parameter isn't used, and a commented-out test
   line, `# raise RuntimeError("TEST: ...")`, is still in the function (P37).
 
-### 5.14 `make_tts()`
+**Tested** with real LibreOffice, text-to-speech and FFmpeg, on a test deck
+called `Sam's_Deck.pptx` with bullet points, a table, a group and an empty slide:
+
+| Check | Result |
+|---|---|
+| Slide images | All 1920 × 1080 |
+| Each clip | Narration + 0.5 s; the end of each clip is silent |
+| The whole video | As long as all the clips together; 1920 × 1080 with sound |
+| Subtitles | 10, one per sentence, none during the pauses |
+| Made twice | `Sam's_Deck/` and `Sam's_Deck_2/`; the first video kept |
+
+### 5.13a `subtitle_pieces()` and `subtitle_cues()`
+
+**Purpose:** split the narration into short subtitles and time them.
+
+**Called by:** `build_video()`, Stage 4.
+
+**`subtitle_pieces(script)`** splits one slide's text into pieces:
+
+1. Split after every `.`, `!`, `?` or `…` that is followed by a space: one piece
+   per sentence.
+2. A sentence longer than `SUBTITLE_MAX_CHARS` (84 characters, about two lines)
+   is split between words into parts of about equal length.
+
+**`subtitle_cues(scripts, durations, pause)`** times the pieces. Each slide's
+narration time is shared between its pieces **by their length**: a piece with a
+quarter of the slide's characters is shown for a quarter of its narration. Then
+the clock moves on by the pause, which has no subtitle.
+
+It returns `(start, end, text)` for every subtitle.
+
+For example, a slide with "Aa. Bbbbbbb." and 3 seconds of narration: "Aa." has 3
+of the 11 characters, so it's shown for 3/11 × 3 = 0.82 seconds, then
+"Bbbbbbb." until 3.0 seconds.
+
+**Notes**
+- Timing by length is an estimate: the voice doesn't speak every character at
+  exactly the same speed, so a subtitle can be a little early or late.
+
+### 5.14 `make_tts()` and `make_tts_with_retry()`
 
 **Purpose:** turns one slide's text into spoken audio.
 
-**Called by:** `build_video()`, once per slide.
+**Called by:** `make_tts()` is called by `make_tts_with_retry()`, which
+`build_video()` calls once per slide.
 
 **Input:** `text`, `out_file` (the MP3 to create), `cfg`. **Output:** none; it
 saves the MP3.
@@ -1781,11 +1955,31 @@ It sends the text to Microsoft's online text-to-speech service, with the voice,
 speed and volume from `config.json`, and saves the reply as an MP3.
 
 `async def` and `await` mean the function waits for the internet without
-blocking. That's why `build_video()` starts it with `asyncio.run()`.
+blocking. That's why it has to be started with `asyncio.run()`.
+
+**`make_tts_with_retry(text, out_file, cfg, label)`** runs `make_tts()` and
+tries again if it fails:
+
+1. Run `make_tts()`, with a limit of `TTS_TIMEOUT` (120 seconds).
+2. Check the MP3 exists and isn't empty. An empty file counts as a failure.
+3. **If it failed:** delete any half-made file, log a warning, wait, and try
+   again. The waits are in `TTS_RETRY_WAITS`: 2 seconds, then 5 seconds.
+4. After 3 failed tries, raise an error that names the slide:
+   ```
+   Text-to-speech failed for slide 2 after 3 tries: <the last error>
+   ```
+
+The warning for a failed try looks like this:
+
+```
+Text-to-speech failed for slide 1 (try 1 of 3): <error>. Trying again in 2 s.
+```
 
 **Notes**
-- It needs internet. There is no retry, so one brief network problem fails the
-  whole video (P33).
+- **Brief network problems no longer fail the video** (fixes P33). Before, there
+  was no retry and no time limit, so one dropped connection failed the whole
+  video, and a frozen connection could wait for ever.
+- It needs internet.
 - `edge-tts` isn't an official Microsoft product. If Microsoft changes the
   service, it can stop working without notice.
 
@@ -1857,17 +2051,18 @@ refer to it.
 | P23 | Duplicates were counted in `total` but not listed in `results`. Now listed, and counted in `duplicates` | `process_next()` | Fixed |
 | P24 | The YouTube link was saved in a text file, but not in `jobs.db`. Now in both, and shown by `/jobs/...` | `process_next()`, `job_registry.py` | Fixed |
 | P25 | The `work/` folder is never cleaned up, so it keeps growing | `process_pptx()` | Open |
-| P26 | A different presentation with the same file name replaces the earlier video without a warning | `process_pptx()` | Open |
+| P26 | A different presentation with the same file name replaced the earlier video without a warning. Now the new video goes in `<name>_2/` and so on | `process_pptx()` | Fixed |
 | P27 | A presentation with a hidden slide always failed with `Slide/image count mismatch` (tested) | `extract_slide_scripts()`, `is_hidden_slide()` | Fixed |
-| P28 | Text in tables and grouped shapes isn't read when a slide has no notes | `extract_slide_scripts()` | Open |
-| P29 | Bullet points without full stops run together when spoken, with no pause | `clean_text()` | Open |
+| P28 | Text in tables and grouped shapes wasn't read when a slide had no notes. Now it is | `extract_slide_scripts()`, `shape_texts()` | Fixed |
+| P29 | Bullet points without full stops ran together when spoken, with no pause. Now each line ends with a pause | `text_to_script()` | Fixed |
 | P30 | LibreOffice and FFmpeg had no time limit, so if one froze, the run waited forever while holding the batch lock | `run_command()` | Fixed |
 | P31 | When LibreOffice or FFmpeg failed, its own error message wasn't shown or logged | `run_command()` | Fixed |
-| P32 | Slide images are 1728 × 972 and are enlarged to 1920 × 1080, which makes text slightly soft (checked) | `render_slides()` | Open |
-| P33 | Text-to-speech has no retry, so a brief network problem fails the whole video | `make_tts()` | Open |
-| P34 | There is no pause between slides | `build_video()` | Open |
-| P35 | A file name containing an apostrophe probably breaks joining the clips (not tested) | `build_video()` | Open |
-| P36 | Each subtitle shows a whole slide's text at once | `build_video()` | Open |
+| P32 | Slide images were 1728 × 972 and were enlarged to 1920 × 1080, which made text slightly soft. Now they're made at the video's size | `render_slides()` | Fixed |
+| P33 | Text-to-speech had no retry, so a brief network problem failed the whole video. Now 3 tries, each with a time limit | `make_tts_with_retry()` | Fixed |
+| P34 | There was no pause between slides. Now 0.5 s, set by `slide_pause_seconds` | `build_video()` | Fixed |
+| P35 | A file name containing an apostrophe would break joining the clips. Now escaped, and tested | `build_video()` | Fixed |
+| P36 | Each subtitle showed a whole slide's text at once. Now one per sentence | `subtitle_cues()` | Fixed |
 | P37 | Leftover code: an unused `pptx_path` parameter and a commented-out test line | `build_video()` | Open |
 | P38 | The server's `/upload-and-process` didn't use the batch lock, so a batch running at the same time could pick up its file | `server.py` | Fixed |
 | P39 | The reason a job failed wasn't stored in `jobs.db`, so `/jobs/...` could only say `failed`. Now stored and shown | `process_next()`, `job_registry.py` | Fixed |
+| P40 | A video made from a server upload gets the random prefix in its YouTube title, such as "616e96c5 Cybersecurity Hygiene Test", because the title is made from the file name | `upload_to_youtube()` | Open |
