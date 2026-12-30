@@ -168,12 +168,12 @@ Run every command from the project folder.
 
 | Purpose | Command | Stops by itself? | Uploads? |
 |---|---|---|---|
-| Make videos for every file in `input_ppt/` | `./run_once.sh` | Yes | No |
+| Make videos for every file in `input_ppt/` | `./run_once.sh` | Yes | Only if `auto_upload` is `true` |
 | Make videos and upload them | `.ytagent/bin/python ppt_youtube_agent.py --process-next --upload` | Yes | Yes |
 | Make one video from any file | `.ytagent/bin/python ppt_youtube_agent.py --input "path/to/file.pptx"` | Yes | No |
 | Log in to YouTube | `./authenticate_youtube.sh` | Yes | No |
-| Start the server | `./start_agent.sh` | No, press `Ctrl+C` | No |
-| Automate with n8n | Import `n8n_workflow.json` into n8n | No | No |
+| Start the server | `./start_agent.sh` | No, press `Ctrl+C` | Only if `auto_upload` is `true` |
+| Automate with n8n | Import `n8n_workflow.json` into n8n | No | Only if `auto_upload` is `true` |
 
 The shortcut scripts are thin wrappers. `./run_once.sh` goes to the project
 folder, activates `.ytagent` and runs:
@@ -236,6 +236,9 @@ turned into a video automatically.
 
 n8n must run on the same computer as the server.
 
+The batches n8n starts upload to YouTube only if `"auto_upload"` is `true` in
+`config.json` (see 4.2).
+
 ---
 
 ## 4. Parameters
@@ -257,7 +260,7 @@ There are three places to control the application:
 |---|---|---|
 | `--process-next` | No | Makes videos for **every** `.pptx` in `input_ppt/` (despite the name, not just the next one) |
 | `--upload` | No | Used with `--process-next` or `--input`: also uploads the videos |
-| `--no-upload` | No | Means "don't upload". This is already the default; it lets scripts say so explicitly |
+| `--no-upload` | No | Used with `--process-next`: don't upload, even if `auto_upload` is `true` in `config.json` |
 | `--input FILE` | Yes, a file path | Makes one video from `FILE`, which can be in any folder |
 | `--auth` | No | Logs in to YouTube and shows your channel name |
 | `-h`, `--help` | No | Shows the list of options |
@@ -269,6 +272,16 @@ For example, `--auth --process-next` only logs in.
 
 **`--upload` works with `--process-next` and `--input`.** On its own, with no
 action, it does nothing.
+
+**Whether a batch uploads:**
+
+| How the batch is started | Uploads? |
+|---|---|
+| `--process-next --upload` | Yes |
+| `--process-next --no-upload` | No |
+| `--process-next` alone, `./run_once.sh`, the server, n8n | Only if `auto_upload` is `true` in `config.json` |
+
+`--input` uploads only with `--upload`; it ignores `auto_upload`.
 
 **If anything fails, the error is written to `logs/agent.log`** as well as shown
 on screen, and the program stops with exit code `1`. A script can check that
@@ -285,7 +298,8 @@ with an error before doing anything.
 | Recorded in `jobs.db` | No | Yes |
 | Checks for duplicates | No | Yes, within 24 hours |
 | Moves the presentation | No | Yes, to `processed/`, `failed/` or `duplicates/` |
-| Can upload | Yes, with `--upload` | Yes, with `--upload` |
+| Can upload | Yes, with `--upload` | Yes, with `--upload`, or when `auto_upload` is `true` |
+| Retries failed uploads | No | Yes, when it uploads |
 
 Use `--input` to try out a presentation, and `--process-next` for real runs.
 
@@ -363,6 +377,7 @@ spaces. `Renewable_Energy_Basics.pptx` becomes "Renewable Energy Basics".
 |---|---|---|
 | `max_workers` | `2` | How many presentations are made into videos at the same time |
 | `delete_input_after_success` | `false` | `true` deletes the presentation after its video is made, instead of moving it to `input_ppt/processed/` |
+| `auto_upload` | `false` | `true` makes every batch upload its videos, including batches started by the server and n8n. `--no-upload` still turns it off for one run. If left out, `false` is used |
 
 ### 4.3 Server endpoints
 
@@ -373,9 +388,9 @@ try them in the browser.
 | Method | Address | What it does | What it returns |
 |---|---|---|---|
 | `GET` | `/health` | Checks the server is running | `{"status": "ok", ...}` |
-| `POST` | `/process-next` | Same as `--process-next`, never uploads | The batch result, as printed by `--process-next` |
+| `POST` | `/process-next` | Same as `--process-next`. Uploads only if `auto_upload` is `true` | The batch result, as printed by `--process-next` |
 | `POST` | `/upload-and-process` | Receives one `.pptx` file and queues it | `{"status": "queued", "file": "...", "status_url": "/jobs/..."}` |
-| `GET` | `/jobs/{file name}` | Shows what happened to a presentation sent to `/upload-and-process` | Its status, and the video's path once made |
+| `GET` | `/jobs/{file name}` | Shows what happened to a presentation sent to `/upload-and-process` | Its status, the video's path once made, and its YouTube link once uploaded |
 
 **`/process-next`**
 - Returns `{"status": "idle", ...}` if `input_ppt/` is empty.
@@ -420,8 +435,8 @@ try them in the browser.
         ▼
   input_ppt/processed/, failed/ or duplicates/
   ```
-- Despite "upload" in its name, it doesn't upload to YouTube. "Upload" means
-  sending the file to the server.
+- "Upload" in its name means sending the file to the server. The video goes to
+  YouTube only if `auto_upload` is `true`.
 
 **`/jobs/{file name}`**
 - Use the name returned by `/upload-and-process`, with its prefix:
@@ -435,12 +450,27 @@ try them in the browser.
 |---|---|---|
 | `queued` | Waiting in `input_ppt/` for a batch to start | |
 | `processing` | A batch is making its video | `job_id`, `created_at` |
-| `success` | The video is made | `video` (its path), `upload_status`, `job_id`, `created_at` |
-| `failed` | Making the video failed | `job_id`, `created_at`. The reason is only in `logs/agent.log` (P39) |
+| `success` | The video is made | `video` (its path), `upload_status`, `job_id`, `created_at`. After an upload: `youtube_url`, or `upload_error` saying why it failed |
+| `failed` | Making the video failed | `error` (why), `job_id`, `created_at` |
 | `duplicate` | The same presentation was processed in the last 24 hours | `duplicate_of`: that earlier job |
 | `rejected` | It wasn't a valid presentation | |
 
+- Fields with no value are left out. For example, `youtube_url` only appears
+  once the video is on YouTube.
 - Unknown name: `404`. A name that isn't a `.pptx` file name: `400`.
+
+A failed job, as `/jobs` shows it:
+
+```json
+{
+  "file": "a1b2c3d4_MyFile.pptx",
+  "status": "failed",
+  "error": "LibreOffice failed (exit code 1): ...",
+  "upload_status": "not_requested",
+  "job_id": "...",
+  "created_at": "..."
+}
+```
 
 If a batch fails completely, `/process-next` returns error `500` with the error
 message.
@@ -472,8 +502,13 @@ main()
 └── process_next()                 --process-next    (5.5)
     ├── batch_lock()               one batch at a time (5.5a)
     ├── job_registry functions     job history       (5.x, to be written)
-    ├── process_pptx()             once per file, 2 at a time, via _process_batch()
-    └── upload_to_youtube()        only with --upload (5.x, to be written)
+    └── _process_batch()           the batch itself  (5.5)
+        ├── process_pptx()         once per file, 2 at a time
+        ├── _record_failed_job()   video failed      (5.5, Stage C)
+        ├── _finish_successful_job()  video made     (5.5, Stage C)
+        ├── _find_uploads_to_retry()  when uploading (5.5, Stage D)
+        └── _upload_videos()       when uploading    (5.5, Stage D)
+            └── upload_to_youtube()                  (5.x, to be written)
 
 process_pptx()                     makes one video   (5.6)
 ├── validate_pptx()                                  (5.7)
@@ -637,7 +672,9 @@ action.
                save_youtube_url(video, result["youtube_url"])
            print(json.dumps(result, indent=2))
        elif args.process_next:
-           result = process_next(upload=args.upload)
+           # None means "use auto_upload from config.json".
+           upload = True if args.upload else False if args.no_upload else None
+           result = process_next(upload=upload)
            print(json.dumps(result, indent=2))
        else:
            parser.print_help()
@@ -648,15 +685,18 @@ action.
 
    - `--input --upload` uploads the finished video and saves its link with
      `save_youtube_url()`, the same helper the batch uses.
+   - For `--process-next`, `upload` is `True` with `--upload`, `False` with
+     `--no-upload`, and `None` with neither. `None` tells `process_next()` to
+     use `auto_upload` from `config.json`.
    - `process_next()` reads `max_workers` from `config.json` itself.
    - `logging.exception()` writes the error **and its full traceback** to the
      terminal and to `logs/agent.log`. `sys.exit(1)` then stops the program with
      exit code `1`, which means "failed".
 
 **Notes**
-- `args.no_upload` is never read. That's intended: not uploading is the default,
-  and the option only lets a script say so explicitly. Being in the mutually
-  exclusive group, it also stops `--upload --no-upload` (P15).
+- `--no-upload` matters when `auto_upload` is `true`: it skips uploading for
+  that one run. Being in the mutually exclusive group, it also stops
+  `--upload --no-upload` (P15).
 
 **Tested**
 
@@ -665,6 +705,7 @@ action.
 | `--input` with a file that doesn't exist | Exit code `1`; the error and traceback are in `agent.log` |
 | `--input FILE --upload` (upload replaced by a stand-in) | Printed the YouTube link and saved `<name>_youtube_url.txt` |
 | `--upload --no-upload` | Still refused by `argparse` |
+| `--process-next` with `auto_upload` `true` / `false`, with and without `--upload` and `--no-upload` (upload replaced by a stand-in) | Uploaded exactly in the cases in the table in 4.1 |
 
 ### 5.3 `load_config()`
 
@@ -781,19 +822,21 @@ After this, any code can write a log line with `logging.info("...")`,
 
 **Purpose:** manages a batch. It finds every presentation waiting in
 `input_ppt/`, skips duplicates, makes the videos, records the results, moves
-the files and, if asked, uploads the videos.
+the files and, if asked, uploads the videos and tries again any uploads that
+failed before.
 
 **Called by:** `main()` for `--process-next`, and the server's `/process-next`.
 
 **Calls:** `load_config()`, `setup_logging()`, `batch_lock()`, then
-`_process_batch()`, which calls `process_pptx()`, `upload_to_youtube()` and
-several `job_registry` functions.
+`_process_batch()`. That calls `process_pptx()`, several `job_registry`
+functions, and four helpers described below: `_record_failed_job()`,
+`_finish_successful_job()`, `_find_uploads_to_retry()` and `_upload_videos()`.
 
 **Input:**
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `upload` | `False` | Upload the videos after making them |
+| `upload` | `None` | Upload the videos after making them. `None` means: use `auto_upload` from `config.json` (`false` if it's missing) |
 | `max_workers` | `2` | How many presentations to make into videos at the same time |
 | `log_busy` | `True` | Log a warning when another batch is already running. The server's upload task sets it to `False` |
 
@@ -805,6 +848,7 @@ several `job_registry` functions.
   "total": 1,
   "successful": 1,
   "failed": 0,
+  "duplicates": 0,
   "results": [
     {
       "file": "Renewable_Energy_Basics_Test.pptx",
@@ -816,8 +860,24 @@ several `job_registry` functions.
 }
 ```
 
-A failed file has `"status": "failed"` and an `"error"` message. A failed upload
-adds `"upload_error"`. If there are no files, it returns
+What a file's entry in `results` can contain:
+
+| Entry | When |
+|---|---|
+| `"status": "success"`, `"video"` | The video was made |
+| `"youtube_url"` | The video was uploaded |
+| `"upload_error"` | The upload failed. It will be tried again (Stage D) |
+| `"warnings"` | The video was made, but a step after it went wrong, such as moving the presentation |
+| `"status": "failed"`, `"error"` | Making the video failed |
+| `"status": "duplicate"`, `"duplicate_of"`, `"moved_to"` | The same presentation was processed in the last 24 hours. `duplicate_of` is that job's ID |
+
+`total` = `successful` + `failed` + `duplicates`.
+
+If the batch tried again uploads that failed before, the reply also has
+`"retried_uploads"`: one entry per video, with `"file"`, `"video"`,
+`"previous_error"` and then `"youtube_url"` or `"upload_error"`.
+
+If there are no files and no uploads to retry, it returns
 `{"status": "idle", "message": "No PowerPoint files found."}`. If another
 batch is already running, it returns
 `{"status": "busy", "message": "Another batch is already running."}`.
@@ -869,7 +929,9 @@ candidates = sorted(
    Subfolders such as `processed/` aren't searched.
 4. Skip files starting with `~$`. PowerPoint creates these temporary files while
    a presentation is open.
-5. If nothing is found, return `"idle"`.
+5. If this batch uploads, find the failed uploads that may be tried again
+   (`_find_uploads_to_retry()`, see Stage D).
+6. If there are no files and no uploads to retry, return `"idle"`.
 
 #### Stage B: Register each file, or set it aside as a duplicate
 
@@ -889,8 +951,9 @@ For each file:
    `success`.
    - **None found:** it creates a job with status `processing` and returns a new
      job ID. The file is added to the list of jobs to run.
-   - **Found:** the file is a duplicate. It's moved to `input_ppt/duplicates/` and
-     a warning is logged.
+   - **Found:** the file is a duplicate. It's moved to `input_ppt/duplicates/`, a
+     warning is logged, and it's listed in `results` with
+     `"status": "duplicate"` and the ID of the earlier job.
 
 A job that **failed** doesn't count as a duplicate, so a fixed presentation can be
 tried again straight away.
@@ -919,52 +982,118 @@ with ThreadPoolExecutor(max_workers=max_workers) as executor:
 With 5 presentations and 2 workers, two start immediately. Each time one
 finishes, the next one starts.
 
-**When a video is made successfully** (the `try` block):
+Only `future.result()` is inside `try`. So only an error while **making the
+video** makes the job fail:
 
-1. Set the job's status to `success` in `jobs.db`, with the video's path.
-2. Add the result to the list of results.
-3. Deal with the presentation:
-   - If `delete_input_after_success` is `true`, delete it.
-   - Otherwise move it to `input_ppt/processed/`, adding the first 8 characters
-     of the job ID to its name: `MyFile_6f00b89c.pptx`.
-4. Record the presentation's new location in `jobs.db`.
-5. If uploading, set the job's upload status to `pending` and add the video to
-   the upload list.
+```python
+try:
+    result = future.result()
+except Exception as exc:
+    _record_failed_job(pptx, job_id, exc, input_dir, results)
+    continue
 
-**When it fails** (the `except` block):
+result = {"file": pptx.name, "status": "success", **result}
+results.append(result)
+_finish_successful_job(pptx, job_id, result, cfg, input_dir)
+```
 
-1. Set the job's status to `failed`.
-2. Log the error.
-3. Move the presentation to `input_ppt/failed/`, also with the job ID in its name.
-4. Add the result, with the error message.
+**When making the video fails**, `_record_failed_job()`:
+
+1. Logs the error.
+2. Sets the job's status to `failed` and **stores the error message** in the
+   job's `error` column, so `/jobs/...` can show why.
+3. Moves the presentation to `input_ppt/failed/`, with the first 8 characters of
+   the job ID added to its name: `MyFile_6f00b89c.pptx`.
+4. Adds the result, with the error message.
+
+**When the video is made**, the job is a success from then on.
+`_finish_successful_job()`:
+
+1. Sets the job's status to `success` in `jobs.db`, with the video's path.
+2. Deals with the presentation:
+   - If `delete_input_after_success` is `true`, deletes it.
+   - Otherwise moves it to `input_ppt/processed/`, also with the job ID in its
+     name.
+3. Records the presentation's new location in `jobs.db`.
+
+Each of these steps is tried on its own. If one goes wrong, the error is logged
+and a sentence is added to the result's `"warnings"`, but the job stays
+`success`:
+
+```json
+{"file": "Second.pptx", "status": "success", "video": "...",
+ "warnings": ["The video was made, but the presentation could not be moved out of input_ppt"]}
+```
+
+Then, if uploading, the job's upload status is set to `pending` and the video
+is added to the upload list.
 
 One failed presentation doesn't stop the others.
 
-#### Stage D: Upload (only with `upload=True`)
+#### Stage D: Upload (only when the batch uploads)
 
-Uploads start only after **all** videos are made, and run one at a time:
+Uploads start only after **all** videos are made, and run one at a time.
+Videos whose upload failed in an earlier batch go first, then this batch's
+videos:
 
 ```python
-for item in videos_to_upload:
-    job_registry.update_upload_status(item["job_id"], "uploading")
-    video_id = upload_to_youtube(item["video"], cfg)
+if upload:
+    _upload_videos(retry_items + videos_to_upload, cfg)
 ```
 
-For each video:
+**Which failed uploads are tried again.** `_find_uploads_to_retry()` asks
+`job_registry.find_uploads_to_retry()` for jobs where:
 
-1. Set the upload status to `uploading`, then upload it.
-2. **If the upload fails:** set the upload status to `failed`, log the error, add
-   `"upload_error"` to that file's result, and go on to the next video.
-3. **If it succeeds:**
-   - set the upload status to `success`
-   - add the YouTube link to that file's result
-   - save the link in a text file next to the video:
-     `output_videos/<name>/<name>_youtube_url.txt`
+- the video was made (`status` is `success`)
+- the upload failed (`upload_status` is `failed`)
+- it has failed fewer than 3 times (`upload_attempts` < `MAX_UPLOAD_ATTEMPTS`)
+- the video was made in the last 7 days (`UPLOAD_RETRY_DAYS`)
+
+If a video file no longer exists, the upload is marked so it's never tried
+again, and a warning is logged.
+
+The limit of 3 matters on the free tier: each upload can use 1600 of the 10,000
+quota units a day, and the server or n8n may start a batch every 10 minutes.
+`MAX_UPLOAD_ATTEMPTS` and `UPLOAD_RETRY_DAYS` are at the top of
+`job_registry.py`.
+
+A video made **without** uploading (`upload_status` `not_requested`) is never
+uploaded later, even after you turn `auto_upload` on.
+
+**How `_upload_videos()` works:**
+
+1. **Log in once** with `youtube_service()`, for all the videos. If that fails,
+   for example because the weekly login has expired, every video is marked
+   `failed` with that message, and nothing is uploaded.
+2. For each video:
+   1. Set the upload status to `uploading`, then upload it with
+      `upload_to_youtube()`.
+   2. **If it succeeds:**
+      - set the upload status to `success`, and save the link in the job's
+        `youtube_url` column
+      - add the link to that file's result
+      - save the link in a text file next to the video:
+        `output_videos/<name>/<name>_youtube_url.txt`
+   3. **If it fails:** set the upload status to `failed`, store the error in
+      `upload_error`, add one to `upload_attempts`, add `"upload_error"` to the
+      result, and go on to the next video.
+   4. **If YouTube says the daily limit is reached** (`quotaExceeded`), stop:
+      this video and the rest are marked `failed` with a message saying so.
+
+**Some failures don't count as a try**, because they aren't the video's fault
+and every video would fail the same way:
+
+| Failure | Counts as a try? | What happens next |
+|---|---|---|
+| The upload itself fails (network, YouTube error) | Yes | Tried again by the next uploading batch, up to 3 tries in all |
+| The login is missing or expired | No | Tried again after you run `./authenticate_youtube.sh` |
+| YouTube's daily limit is reached | No | Tried again by a batch the next day |
 
 #### Stage E: Summarise
 
-Count the successful and failed videos, log
-`Batch completed. Successful: X, Failed: Y`, and return the result.
+Count the successful, failed and duplicate files, log
+`Batch completed. Successful: X, Failed: Y, Duplicates: Z`, and return the
+result.
 
 `successful` and `failed` only count **making videos**. A batch can show
 `Successful: 1` even when the upload failed, so check `upload_error` or the
@@ -979,10 +1108,24 @@ status          processing ──► success
                            └─► failed      (also when its run was interrupted)
 
 upload_status   not_requested ──► pending ──► uploading ──► success
-                                                       └─► failed   (also when interrupted)
+                                                 ▲     └─► failed   (also when interrupted)
+                                                 └─────────┘  tried again by a later uploading batch
 ```
 
-`upload_status` stays `not_requested` when `--upload` isn't used.
+`upload_status` stays `not_requested` when the batch doesn't upload.
+
+The other columns that record what happened:
+
+| Column | Holds |
+|---|---|
+| `output_path` | The video's path |
+| `error` | Why making the video failed |
+| `youtube_url` | The video's YouTube link |
+| `upload_error` | Why the last upload failed. Cleared when an upload succeeds |
+| `upload_attempts` | How many uploads failed in a way that counts as a try |
+
+`initialize_database()` adds these columns to an older `jobs.db` without
+touching its rows.
 
 **Notes**
 - **Interrupted runs are cleaned up** (fixes P3). Every file is registered as
@@ -1001,8 +1144,11 @@ upload_status   not_requested ──► pending ──► uploading ──► su
   | The stuck job | Still `processing` | `failed`, plus a new `success` job |
   | An upload stuck at `uploading` | Still `uploading` | `failed` |
 
-- An upload marked `failed` this way may in fact have reached YouTube just before
-  the run stopped. Check YouTube Studio before uploading that video again.
+- An interrupted upload is handled in two ways:
+  - still `pending`, so it never started: marked `failed` and tried again later.
+  - `uploading`, so it stopped half way: the video may already be on YouTube.
+    It's marked `failed`, is **never retried automatically**, and its
+    `upload_error` says to check YouTube Studio.
 - **Only one batch runs at a time** (fixes P20). Before the lock was added, a
   second run that started while a batch was going (for example n8n calling every
   10 minutes during a long batch) saw the files being worked on as duplicates and
@@ -1011,15 +1157,35 @@ upload_status   not_requested ──► pending ──► uploading ──► su
   is covered by the lock too. It passes `log_busy=False`, because it retries
   while a batch is running and writes its own single "waiting" message, instead
   of a "busy" warning every 5 seconds.
-- If anything fails **after** a video is made, such as moving the presentation,
-  the `except` block marks the job `failed`, even though the video exists (P21).
-- A video whose upload failed can't be uploaded again without making the video
-  again, and the duplicate check blocks that for 24 hours (P4).
+- **An error after the video is made no longer fails the job** (fixes P21). It
+  used to: the whole block was in one `try`, so a failed move marked the job
+  `failed` although the video existed.
+- **Failed uploads are tried again** (fixes P4). Before, the only way was to make
+  the video again, and the duplicate check blocked that for 24 hours.
 - A file that is still being copied into `input_ppt/` can be picked up half
   finished (P22).
-- Duplicates aren't listed in `results`, but are counted in `total`. So
-  `successful + failed` can be less than `total` with no explanation (P23).
-- The YouTube link is saved in a text file, but not in `jobs.db` (P24).
+- **Duplicates are listed in `results`** and counted in `duplicates` (fixes P23).
+- **The YouTube link and the reasons for failures are saved in `jobs.db`**
+  (fixes P24 and P39).
+
+**Tested** with a separate test folder and database, and YouTube replaced by a
+stand-in, so nothing was really uploaded:
+
+| Test | Result |
+|---|---|
+| A copy of the real `jobs.db` | New columns added, all rows kept |
+| A presentation that fails | Its error is in `jobs.db` and in `/jobs/...` |
+| Moving the presentation fails after its video is made | Job `success`, with a warning in the result |
+| A duplicate | Listed in `results`; `total` = `successful` + `failed` + `duplicates` |
+| `auto_upload` `true` | Uploaded; link in `jobs.db`, the result, the text file and `/jobs/...` |
+| Upload fails, then the next batch runs with no new files | Uploaded by the second batch |
+| A batch that doesn't upload | Didn't retry |
+| Upload fails 5 batches in a row | Stopped after 3 tries |
+| Login expired for 4 batches, then signed in | No tries used up; uploaded after signing in |
+| Daily limit reached with 2 videos | Both waited, no tries used up; both uploaded next time |
+| Interrupted at `pending` / at `uploading` | Retried / not retried, with the YouTube Studio message |
+| Video file deleted; job 8 days old | Not retried |
+| A real presentation through LibreOffice and FFmpeg | Video made and "uploaded" |
 
 ### 5.5a `batch_lock()`
 
@@ -1669,9 +1835,9 @@ refer to it.
 | P1 | Finished videos were recorded as failed in `jobs.db` | `process_next()` | Fixed |
 | P2 | Speaker notes were read over the wrong slide after slides were reordered (tested) | `extract_slide_scripts()`, now `get_slide_notes()` | Fixed |
 | P3 | A run that was interrupted left its job as `processing`, so a rerun within 24 hours was treated as a duplicate | `_process_batch()`, `fail_interrupted_jobs()` | Fixed |
-| P4 | A failed upload can't be retried without making the video again | `process_next()` | Open |
+| P4 | A failed upload couldn't be retried without making the video again. Now later uploading batches try it again, up to 3 times | `process_next()`, `job_registry.py` | Fixed |
 | P5 | An expired YouTube login crashed instead of opening the browser. Now `--auth` signs in again, and upload runs stop with a clear message | `youtube_service()` | Fixed |
-| P6 | The server and n8n never upload | `server.py` | Open |
+| P6 | The server and n8n never uploaded. Now they do when `"auto_upload"` is `true` in `config.json` (off by default) | `server.py`, `process_next()` | Fixed |
 | P7 | `--input` ignored `--upload` without any warning. It now uploads | `main()` | Fixed |
 | P8 | There is no shortcut script that uploads | `*.sh` | Open |
 | P9 | The `.sh` scripts end with a stray `EOF` line, which prints `EOF: command not found` | `*.sh` | Open |
@@ -1686,10 +1852,10 @@ refer to it.
 | P18 | `logs/agent.log` is never cleared or rotated, so it keeps growing | `setup_logging()` | Open |
 | P19 | The log stores the Google sign-in address and its one-time code (low risk, but don't share the log) | `setup_logging()` | Open |
 | P20 | Two runs at the same time (for example n8n and a manual run) could break each other: the second moved the first run's files to `duplicates/` | `process_next()`, now `batch_lock()` | Fixed |
-| P21 | An error after the video is made, such as when moving the presentation, marks the job `failed` even though the video exists | `process_next()` | Open |
+| P21 | An error after the video was made, such as when moving the presentation, marked the job `failed` even though the video existed. Now the job stays `success`, with a warning | `process_next()` | Fixed |
 | P22 | A presentation that is still being copied into `input_ppt/` can be picked up half finished. Fixed for server uploads, which arrive in one step; still open for files copied in by hand | `process_next()` | Partly fixed |
-| P23 | Duplicates are counted in `total` but not listed in `results` | `process_next()` | Open |
-| P24 | The YouTube link is saved in a text file, but not in `jobs.db` | `process_next()` | Open |
+| P23 | Duplicates were counted in `total` but not listed in `results`. Now listed, and counted in `duplicates` | `process_next()` | Fixed |
+| P24 | The YouTube link was saved in a text file, but not in `jobs.db`. Now in both, and shown by `/jobs/...` | `process_next()`, `job_registry.py` | Fixed |
 | P25 | The `work/` folder is never cleaned up, so it keeps growing | `process_pptx()` | Open |
 | P26 | A different presentation with the same file name replaces the earlier video without a warning | `process_pptx()` | Open |
 | P27 | A presentation with a hidden slide always failed with `Slide/image count mismatch` (tested) | `extract_slide_scripts()`, `is_hidden_slide()` | Fixed |
@@ -1704,4 +1870,4 @@ refer to it.
 | P36 | Each subtitle shows a whole slide's text at once | `build_video()` | Open |
 | P37 | Leftover code: an unused `pptx_path` parameter and a commented-out test line | `build_video()` | Open |
 | P38 | The server's `/upload-and-process` didn't use the batch lock, so a batch running at the same time could pick up its file | `server.py` | Fixed |
-| P39 | The reason a job failed isn't stored in `jobs.db`, so `/jobs/...` can only say `failed`. The reason is in `logs/agent.log` | `process_next()`, `job_registry.py` | Open |
+| P39 | The reason a job failed wasn't stored in `jobs.db`, so `/jobs/...` could only say `failed`. Now stored and shown | `process_next()`, `job_registry.py` | Fixed |

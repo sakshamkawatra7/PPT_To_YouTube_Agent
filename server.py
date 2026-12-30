@@ -16,6 +16,7 @@ def health():
 
 @app.post("/process-next")
 def run_queue():
+    """Run a batch. It uploads only if "auto_upload" is true in config.json."""
     try:
         return process_next()
     except Exception as exc:
@@ -117,15 +118,19 @@ def upload_and_process(
 
 
 def job_reply(job: dict) -> dict:
-    """Describe a job from jobs.db."""
-    return {
+    """Describe a job from jobs.db, leaving out details that are empty."""
+    reply = {
         "file": job["filename"],
         "status": job["status"],
+        "error": job.get("error"),
         "upload_status": job["upload_status"],
+        "youtube_url": job.get("youtube_url"),
+        "upload_error": job.get("upload_error"),
         "video": job["output_path"],
         "job_id": job["job_id"],
         "created_at": job["created_at"],
     }
+    return {key: value for key, value in reply.items() if value is not None}
 
 
 @app.get("/jobs/{file_name}")
@@ -138,8 +143,10 @@ def job_status(file_name: str):
 
     - queued:     waiting in input_ppt/ for a batch to start
     - processing: a batch is making its video
-    - success:    the video is made ("video" gives its path)
-    - failed:     making the video failed
+    - success:    the video is made ("video" gives its path; after an
+                  upload, "youtube_url" gives its link, or
+                  "upload_error" says why the upload failed)
+    - failed:     making the video failed ("error" says why)
     - duplicate:  the same presentation was processed in the last 24 hours
     - rejected:   it was not a valid presentation
     """

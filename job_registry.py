@@ -7,6 +7,14 @@ from contextlib import contextmanager
 
 DB_PATH = Path(__file__).resolve().parent / "jobs.db"
 
+# A failed YouTube upload is tried again by later uploading batches, up
+# to this many tries in all, and only for videos made in the last
+# UPLOAD_RETRY_DAYS days. Each try can use 1600 of the 10,000 free
+# quota units a day, so a video that keeps failing must not be retried
+# forever.
+MAX_UPLOAD_ATTEMPTS = 3
+UPLOAD_RETRY_DAYS = 7
+
 
 def calculate_file_hash(file_path: Path) -> str:
     """
@@ -118,6 +126,22 @@ def initialize_database():
             ADD COLUMN upload_status TEXT NOT NULL DEFAULT 'not_requested'
         """)
 
+        # error:           why making the video failed
+        # youtube_url:     the link of the uploaded video
+        # upload_error:    why the last upload failed
+        # upload_attempts: failed uploads so far (see MAX_UPLOAD_ATTEMPTS)
+        new_columns = {
+            "error": "TEXT",
+            "youtube_url": "TEXT",
+            "upload_error": "TEXT",
+            "upload_attempts": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for name, column_type in new_columns.items():
+            if name not in columns:
+                connection.execute(
+                    f"ALTER TABLE jobs ADD COLUMN {name} {column_type}"
+                )
+
         connection.execute("""
             CREATE INDEX IF NOT EXISTS
             idx_jobs_hash_created
@@ -194,10 +218,11 @@ def update_job_status(
     job_id: str,
     status: str,
     output_path: str | None = None,
+    error: str | None = None,
 ):
     """
     Update the status of a registered job.
-    Optionally store the generated video path.
+    Optionally store the generated video path, or why the job failed.
     """
     allowed_statuses = {"processing", "success", "failed"}
 
@@ -209,10 +234,11 @@ def update_job_status(
             """
             UPDATE jobs
             SET status = ?,
-                output_path = ?
+                output_path = ?,
+                error = ?
             WHERE job_id = ?
             """,
-            (status, output_path, job_id),
+            (status, output_path, error, job_id),
         )
 
         if cursor.rowcount == 0:
@@ -236,20 +262,80 @@ def fail_interrupted_jobs() -> tuple[int, int]:
         jobs = connection.execute(
             """
             UPDATE jobs
-            SET status = 'failed'
+            SET status = 'failed',
+                error = 'The run stopped before this job finished.'
             WHERE status = 'processing'
             """
         ).rowcount
 
+        # Not started yet: safe to retry later.
         uploads = connection.execute(
             """
             UPDATE jobs
-            SET upload_status = 'failed'
-            WHERE upload_status IN ('pending', 'uploading')
+            SET upload_status = 'failed',
+                upload_error = 'The run stopped before this upload started.'
+            WHERE upload_status = 'pending'
             """
         ).rowcount
 
+        # Stopped half way: the video may already be on YouTube, so it
+        # is never retried automatically (attempts set to the maximum).
+        uploads += connection.execute(
+            """
+            UPDATE jobs
+            SET upload_status = 'failed',
+                upload_error = 'The run stopped during this upload. The '
+                    || 'video may already be on YouTube: check YouTube '
+                    || 'Studio. It will not be retried automatically.',
+                upload_attempts = ?
+            WHERE upload_status = 'uploading'
+            """,
+            (MAX_UPLOAD_ATTEMPTS,),
+        ).rowcount
+
     return jobs, uploads
+
+
+def find_uploads_to_retry() -> list[dict]:
+    """
+    Find videos that were made but whose upload failed, and that may be
+    tried again: fewer than MAX_UPLOAD_ATTEMPTS failed tries, and made
+    in the last UPLOAD_RETRY_DAYS days. Oldest first.
+    """
+    cutoff_time = (
+        datetime.now(timezone.utc) - timedelta(days=UPLOAD_RETRY_DAYS)
+    ).isoformat()
+
+    with get_connection() as connection:
+        jobs = connection.execute(
+            """
+            SELECT *
+            FROM jobs
+            WHERE status = 'success'
+              AND upload_status = 'failed'
+              AND upload_attempts < ?
+              AND output_path IS NOT NULL
+              AND created_at >= ?
+            ORDER BY created_at
+            """,
+            (MAX_UPLOAD_ATTEMPTS, cutoff_time),
+        ).fetchall()
+
+    return [dict(job) for job in jobs]
+
+
+def stop_upload_retries(job_id: str, reason: str):
+    """Mark a failed upload as one that must not be tried again."""
+    with get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE jobs
+            SET upload_attempts = ?,
+                upload_error = ?
+            WHERE job_id = ?
+            """,
+            (MAX_UPLOAD_ATTEMPTS, reason, job_id),
+        )
 
 
 def find_recent_failed_job(file_hash: str):
@@ -353,10 +439,20 @@ def update_job_stored_path(
             raise ValueError(f"Job not found: {job_id}")
 
 
-def update_upload_status(job_id: str, upload_status: str):
+def update_upload_status(
+    job_id: str,
+    upload_status: str,
+    youtube_url: str | None = None,
+    error: str | None = None,
+    count_attempt: bool = False,
+):
     """
     Update the YouTube upload status independently
     of the video processing status.
+
+    youtube_url is kept once set. error replaces the last upload error
+    (None clears it). count_attempt=True adds one to upload_attempts,
+    for a failed try that counts towards MAX_UPLOAD_ATTEMPTS.
     """
     allowed_statuses = {
         "not_requested",
@@ -375,10 +471,13 @@ def update_upload_status(job_id: str, upload_status: str):
         cursor = connection.execute(
             """
             UPDATE jobs
-            SET upload_status = ?
+            SET upload_status = ?,
+                youtube_url = COALESCE(?, youtube_url),
+                upload_error = ?,
+                upload_attempts = upload_attempts + ?
             WHERE job_id = ?
             """,
-            (upload_status, job_id),
+            (upload_status, youtube_url, error, int(count_attempt), job_id),
         )
 
         if cursor.rowcount == 0:

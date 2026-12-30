@@ -9,6 +9,7 @@ import asyncio
 from pptx import Presentation
 from pptx.exc import PackageNotFoundError
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.exceptions import RefreshError
@@ -36,7 +37,7 @@ KNOWN_SETTINGS = {
     "youtube_privacy", "youtube_category_id", "youtube_language",
     "youtube_tags", "channel_description_suffix",
     "made_for_kids", "contains_synthetic_media",
-    "delete_input_after_success", "max_workers",
+    "delete_input_after_success", "max_workers", "auto_upload",
 }
 
 YOUTUBE_PRIVACY_VALUES = ("private", "unlisted", "public")
@@ -85,7 +86,7 @@ def check_config(cfg: dict) -> list[str]:
         if key in cfg and not (isinstance(cfg[key], str) and re.fullmatch(r"[+-]\d+%", cfg[key])):
             problems.append(f'"{key}" is {cfg[key]!r}; it must look like "+0%", "+10%" or "-10%".')
 
-    for key in ("made_for_kids", "contains_synthetic_media", "delete_input_after_success"):
+    for key in ("made_for_kids", "contains_synthetic_media", "delete_input_after_success", "auto_upload"):
         if key in cfg and not isinstance(cfg[key], bool):
             problems.append(f'"{key}" is {cfg[key]!r}; it must be true or false (without quotes).')
 
@@ -530,8 +531,14 @@ def youtube_service(interactive: bool = False):
     token_path.write_text(creds.to_json(), encoding="utf-8")
     return build("youtube", "v3", credentials=creds)
 
-def upload_to_youtube(video_path: Path, cfg: dict, title: str | None = None):
-    youtube = youtube_service()
+def upload_to_youtube(video_path: Path, cfg: dict, title: str | None = None, youtube=None):
+    """
+    Upload one video and return its YouTube video ID.
+
+    Pass youtube (from youtube_service()) to reuse one login for
+    several uploads.
+    """
+    youtube = youtube or youtube_service()
     clean_title = (title or video_path.stem.replace("_", " ").replace("-", " "))[:100]
     description = (
         f"{clean_title}\n\n"
@@ -716,18 +723,21 @@ def save_youtube_url(video: Path, youtube_url: str) -> None:
         )
 
 
-def process_next(upload=False, max_workers=None, log_busy=True):
+def process_next(upload=None, max_workers=None, log_busy=True):
     """
     Process every presentation waiting in input_ppt, unless another
     batch is already running.
 
-    max_workers defaults to the "max_workers" setting in config.json.
+    upload and max_workers default to the "auto_upload" and
+    "max_workers" settings in config.json.
     Set log_busy=False to skip the "already running" warning, for
     callers that retry and log their own message.
     """
     cfg = load_config()
     setup_logging()
 
+    if upload is None:
+        upload = cfg.get("auto_upload", False)
     if max_workers is None:
         max_workers = cfg.get("max_workers", 2)
 
@@ -771,7 +781,10 @@ def _process_batch(cfg, upload, max_workers):
         if not p.name.startswith("~$")
     )
 
-    if not candidates:
+    # Uploads that failed in an earlier batch, to try again (P4).
+    retries = _find_uploads_to_retry() if upload else []
+
+    if not candidates and not retries:
         logging.info("No .pptx files waiting in input_ppt.")
         return {
             "status": "idle",
@@ -780,12 +793,13 @@ def _process_batch(cfg, upload, max_workers):
 
     max_workers = max(1, int(max_workers))
 
-    logging.info(
-        "Starting batch processing: %s presentations, %s workers.",
-        len(candidates),
-        max_workers,
-    )
-    
+    if candidates:
+        logging.info(
+            "Starting batch processing: %s presentations, %s workers.",
+            len(candidates),
+            max_workers,
+        )
+
     jobs_to_process = []
     results = []
     videos_to_upload = []
@@ -810,26 +824,32 @@ def _process_batch(cfg, upload, max_workers):
                 job_info,
                 pptx.name,
             )
+            continue
 
-        else:
-            logging.warning(
-                "Duplicate detected: %s. Existing job: %s",
-                pptx.name,
-                job_info["job_id"],
-            )
+        logging.warning(
+            "Duplicate detected: %s. Existing job: %s",
+            pptx.name,
+            job_info["job_id"],
+        )
 
-            duplicates_dir = input_dir / "duplicates"
+        result = {
+            "file": pptx.name,
+            "status": "duplicate",
+            "duplicate_of": job_info["job_id"],
+        }
 
+        try:
             duplicate_path = job_registry.move_job_file(
                 pptx,
-                duplicates_dir,
+                input_dir / "duplicates",
                 uuid.uuid4().hex,
             )
+            logging.info("Moved duplicate file to: %s", duplicate_path)
+            result["moved_to"] = str(duplicate_path)
+        except Exception:
+            logging.exception("Could not move duplicate file: %s", pptx.name)
 
-            logging.info(
-                "Moved duplicate file to: %s",
-                duplicate_path,
-            )
+        results.append(result)
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
 
@@ -850,158 +870,55 @@ def _process_batch(cfg, upload, max_workers):
             try:
                 result = future.result()
 
-                job_registry.update_job_status(
-                    job_id,
-                    "success",
-                    output_path=result["video"],
-                )
-
-                logging.info("Successfully processed: %s", pptx.name)
-
-                results.append({
-                    "file": pptx.name,
-                    "status": "success",
-                    **result,
-                })
-
-                if cfg.get("delete_input_after_success", False):
-                    pptx.unlink(missing_ok=True)
-
-                    job_registry.update_job_stored_path(
-                        job_id,
-                        None,
-                    )
-                else:
-                    done_dir = input_dir / "processed"
-
-                    stored_path = job_registry.move_job_file(
-                        pptx,
-                        done_dir,
-                        job_id,
-                    )
-
-                    job_registry.update_job_stored_path(
-                        job_id,
-                        stored_path,
-                    )
-                if upload:
-                    job_registry.update_upload_status(
-                        job_id,
-                        "pending",
-                    )
-                    videos_to_upload.append({
-                        "file": pptx.name,
-                        "video": Path(result["video"]),
-                        "job_id": job_id,
-                    })               
-
             except Exception as exc:
-                job_registry.update_job_status(
-                    job_id,
-                    "failed",
-                )
-                
-                logging.error(
-                    "Failed processing %s: %s",
-                    pptx.name,
-                    exc,
-                )
-
-                failed_dir = input_dir / "failed"
-
-                try:
-                    stored_path = job_registry.move_job_file(
-                        pptx,
-                        failed_dir,
-                        job_id,
-                    )
-
-                    job_registry.update_job_stored_path(
-                        job_id,
-                        stored_path,
-                    )
-
-                except Exception:
-                    logging.exception(
-                        "Could not move failed file: %s",
-                        pptx.name,
-                    )
-
-                results.append({
-                    "file": pptx.name,
-                    "status": "failed",
-                    "error": str(exc),
-                })
-    
-    
-    if upload:
-        for item in videos_to_upload:
-            try:
-                logging.info(
-                    "Uploading to YouTube: %s",
-                    item["file"],
-                )
-
-                job_registry.update_upload_status(
-                    item["job_id"],
-                    "uploading",
-                )
-
-                video_id = upload_to_youtube(item["video"], cfg)
-
-            except Exception as exc:
-                try:
-                    job_registry.update_upload_status(
-                        item["job_id"],
-                        "failed",
-                    )
-                except Exception:
-                    logging.exception(
-                        "Could not update upload status for %s",
-                        item["file"],
-                    )
-
-                logging.exception(
-                    "YouTube upload failed for %s: %s",
-                    item["file"],
-                    exc,
-                )
-
-                for result in results:
-                    if result["file"] == item["file"]:
-                        result["upload_error"] = str(exc)
-                        break
-
+                _record_failed_job(pptx, job_id, exc, input_dir, results)
                 continue
 
-            youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+            # The video exists now, so the job is a success even if a
+            # step below goes wrong (P21). Such problems are logged and
+            # listed under "warnings" in the result.
+            result = {"file": pptx.name, "status": "success", **result}
+            results.append(result)
+            _finish_successful_job(pptx, job_id, result, cfg, input_dir)
 
-            # The YouTube upload has succeeded.
-            try:
-                job_registry.update_upload_status(
-                    item["job_id"],
-                    "success",
-                )
-            except Exception:
-                logging.exception(
-                    "Video uploaded, but database status update failed: %s",
-                    item["file"],
-                )
+            if upload:
+                try:
+                    job_registry.update_upload_status(job_id, "pending")
+                except Exception:
+                    logging.exception(
+                        "Could not record the pending upload for %s", pptx.name
+                    )
+                videos_to_upload.append({
+                    "file": pptx.name,
+                    "video": Path(result["video"]),
+                    "job_id": job_id,
+                    "result": result,
+                })
 
-            # Record the URL in the processing result.
-            for result in results:
-                if result["file"] == item["file"]:
-                    result["youtube_url"] = youtube_url
-                    break
+    # Older videos waiting for a retry go first, then this batch's videos.
+    retried_uploads = []
+    retry_items = []
+    for job in retries:
+        retry = {
+            "file": job["filename"],
+            "video": job["output_path"],
+            "previous_error": job["upload_error"],
+        }
+        retried_uploads.append(retry)
+        retry_items.append({
+            "file": job["filename"],
+            "video": Path(job["output_path"]),
+            "job_id": job["job_id"],
+            "result": retry,
+        })
 
-            # Save the URL locally as a separate operation.
-            save_youtube_url(item["video"], youtube_url)
+    if retry_items:
+        logging.info(
+            "Trying again %s upload(s) that failed before.", len(retry_items)
+        )
 
-            logging.info(
-                "Successfully uploaded %s: %s",
-                item["file"],
-                youtube_url,
-            )
+    if upload:
+        _upload_videos(retry_items + videos_to_upload, cfg)
 
     successful = sum(
         1 for item in results if item["status"] == "success"
@@ -1009,20 +926,201 @@ def _process_batch(cfg, upload, max_workers):
     failed = sum(
         1 for item in results if item["status"] == "failed"
     )
-
-    logging.info(
-        "Batch completed. Successful: %s, Failed: %s",
-        successful,
-        failed,
+    duplicates = sum(
+        1 for item in results if item["status"] == "duplicate"
     )
 
-    return {
+    logging.info(
+        "Batch completed. Successful: %s, Failed: %s, Duplicates: %s",
+        successful,
+        failed,
+        duplicates,
+    )
+
+    reply = {
         "status": "completed",
         "total": len(candidates),
         "successful": successful,
         "failed": failed,
+        "duplicates": duplicates,
         "results": results,
     }
+    if retried_uploads:
+        reply["retried_uploads"] = retried_uploads
+    return reply
+
+
+def _record_failed_job(pptx: Path, job_id: str, exc: Exception, input_dir: Path, results: list) -> None:
+    """Mark a job failed, with its reason, and move its file to failed/."""
+    logging.error("Failed processing %s: %s", pptx.name, exc)
+
+    try:
+        job_registry.update_job_status(job_id, "failed", error=str(exc))
+    except Exception:
+        logging.exception("Could not mark the job failed: %s", pptx.name)
+
+    try:
+        stored_path = job_registry.move_job_file(
+            pptx,
+            input_dir / "failed",
+            job_id,
+        )
+        job_registry.update_job_stored_path(job_id, stored_path)
+
+    except Exception:
+        logging.exception(
+            "Could not move failed file: %s",
+            pptx.name,
+        )
+
+    results.append({
+        "file": pptx.name,
+        "status": "failed",
+        "error": str(exc),
+    })
+
+
+def _finish_successful_job(pptx: Path, job_id: str, result: dict, cfg: dict, input_dir: Path) -> None:
+    """
+    Record a made video in jobs.db and move (or delete) its presentation.
+
+    Each step is tried on its own. A step that fails is logged and added
+    to result["warnings"]; it doesn't make the job fail.
+    """
+    def warn(message):
+        logging.exception("%s: %s", message, pptx.name)
+        result.setdefault("warnings", []).append(message)
+
+    try:
+        job_registry.update_job_status(
+            job_id,
+            "success",
+            output_path=result["video"],
+        )
+    except Exception:
+        warn("The video was made, but jobs.db could not be updated")
+
+    logging.info("Successfully processed: %s", pptx.name)
+
+    try:
+        if cfg.get("delete_input_after_success", False):
+            pptx.unlink(missing_ok=True)
+            job_registry.update_job_stored_path(job_id, None)
+        else:
+            stored_path = job_registry.move_job_file(
+                pptx,
+                input_dir / "processed",
+                job_id,
+            )
+            job_registry.update_job_stored_path(job_id, stored_path)
+    except Exception:
+        warn("The video was made, but the presentation could not be moved out of input_ppt")
+
+
+def _find_uploads_to_retry() -> list[dict]:
+    """
+    Failed uploads that may be tried again, leaving out any whose video
+    file is gone (those are marked so they aren't looked at again).
+    """
+    retries = []
+    for job in job_registry.find_uploads_to_retry():
+        if Path(job["output_path"]).is_file():
+            retries.append(job)
+            continue
+        logging.warning(
+            "Can't retry the upload of %s: its video file no longer exists.",
+            job["filename"],
+        )
+        job_registry.stop_upload_retries(
+            job["job_id"],
+            "The video file no longer exists, so the upload can't be retried.",
+        )
+    return retries
+
+
+# YouTube error reasons that mean "no more uploads today". Every other
+# upload would fail the same way, so the batch stops uploading, and the
+# try isn't counted against the video.
+YOUTUBE_LIMIT_REASONS = {"quotaExceeded", "dailyLimitExceeded", "uploadLimitExceeded"}
+
+
+def _is_youtube_limit_error(exc: Exception) -> bool:
+    if not isinstance(exc, HttpError):
+        return False
+    details = exc.error_details if isinstance(exc.error_details, list) else []
+    return any(
+        isinstance(detail, dict) and detail.get("reason") in YOUTUBE_LIMIT_REASONS
+        for detail in details
+    )
+
+
+def _upload_videos(items: list[dict], cfg: dict) -> None:
+    """
+    Upload videos one at a time and record each outcome in jobs.db.
+
+    Each item has "file", "video", "job_id" and "result"; the YouTube
+    link, or the error, is added to item["result"].
+
+    Failures that aren't the video's fault, a missing login or YouTube's
+    daily limit, stop the uploads without using up the video's tries,
+    so the next uploading batch tries again.
+    """
+    if not items:
+        return
+
+    def record(item, upload_status, **details):
+        try:
+            job_registry.update_upload_status(item["job_id"], upload_status, **details)
+        except Exception:
+            logging.exception(
+                "Could not update the upload status for %s", item["file"]
+            )
+
+    def fail_rest(rest, message):
+        for item in rest:
+            item["result"]["upload_error"] = message
+            record(item, "failed", error=message)
+
+    try:
+        youtube = youtube_service()
+    except Exception as exc:
+        logging.error("Can't upload to YouTube: %s", exc)
+        fail_rest(items, str(exc))
+        return
+
+    for index, item in enumerate(items):
+        logging.info("Uploading to YouTube: %s", item["file"])
+        record(item, "uploading")
+
+        try:
+            video_id = upload_to_youtube(item["video"], cfg, youtube=youtube)
+
+        except Exception as exc:
+            if _is_youtube_limit_error(exc):
+                message = (
+                    "YouTube's daily upload limit has been reached. "
+                    "The upload will be tried again by a later batch."
+                )
+                logging.error("%s (%s)", message, exc)
+                fail_rest(items[index:], message)
+                return
+
+            logging.exception("YouTube upload failed for %s", item["file"])
+            item["result"]["upload_error"] = str(exc)
+            record(item, "failed", error=str(exc), count_attempt=True)
+            continue
+
+        youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+        item["result"]["youtube_url"] = youtube_url
+        item["result"].pop("upload_error", None)
+        record(item, "success", youtube_url=youtube_url)
+        save_youtube_url(item["video"], youtube_url)
+
+        logging.info(
+            "Successfully uploaded %s: %s",
+            item["file"],
+            youtube_url,
+        )
 
 
 def main():
@@ -1033,14 +1131,14 @@ def main():
     upload_group.add_argument(
         "--upload",
         action="store_true",
-        help="Upload the videos to YouTube (with --process-next or --input)",
+        help="Upload the videos to YouTube (with --process-next or --input). "
+             'For --process-next, the default comes from "auto_upload" in config.json',
     )
 
     upload_group.add_argument(
         "--no-upload",
         action="store_true",
-        help="Don't upload. This is the default; the option exists so "
-             "scripts can say so explicitly",
+        help="Don't upload, even if \"auto_upload\" is true in config.json",
     )
     parser.add_argument("--auth", action="store_true", help="Authenticate the YouTube channel")
     parser.add_argument("--process-next", action="store_true", help="Process all .pptx files in input_ppt")
@@ -1062,7 +1160,9 @@ def main():
                 save_youtube_url(video, result["youtube_url"])
             print(json.dumps(result, indent=2))
         elif args.process_next:
-            result = process_next(upload=args.upload)
+            # None means "use auto_upload from config.json".
+            upload = True if args.upload else False if args.no_upload else None
+            result = process_next(upload=upload)
             print(json.dumps(result, indent=2))
         else:
             parser.print_help()
