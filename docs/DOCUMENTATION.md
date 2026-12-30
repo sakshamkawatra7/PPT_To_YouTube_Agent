@@ -9,8 +9,8 @@ how to set it up, how to run it, and how the code works.
 2. [Setup](#2-setup)
 3. [Starting the application](#3-starting-the-application)
 4. [Parameters](#4-parameters): command options, `config.json` settings, server endpoints
-5. [Code walkthrough](#5-code-walkthrough): every function, in the order it runs *(in progress)*
-6. Data and folders: `jobs.db` and where files go *(to be written)*
+5. [Code walkthrough](#5-code-walkthrough): every function, in the order it runs
+6. [Data and folders](#6-data-and-folders): where files go, what's private, what you can delete
 7. [Known problems and improvements](#7-known-problems-and-improvements)
 
 ---
@@ -509,11 +509,11 @@ Each function is described in the same way:
 main()
 ├── setup_logging()
 ├── load_config()
-├── authenticate()                 --auth            (5.x, to be written)
+├── authenticate()                 --auth            (5.17)
 ├── process_pptx()                 --input           (5.6)
 └── process_next()                 --process-next    (5.5)
     ├── batch_lock()               one batch at a time (5.5a)
-    ├── job_registry functions     job history       (5.x, to be written)
+    ├── job_registry functions     job history       (5.18)
     └── _process_batch()           the batch itself  (5.5)
         ├── ready_files()          skip files being copied (5.5, Stage A)
         ├── process_pptx()         once per file, 2 at a time
@@ -521,8 +521,8 @@ main()
         ├── _finish_successful_job()  video made     (5.5, Stage C)
         ├── _find_uploads_to_retry()  when uploading (5.5, Stage D)
         └── _upload_videos()       when uploading    (5.5, Stage D)
-            ├── video_title()      title without the server's prefix
-            └── upload_to_youtube()                  (5.x, to be written)
+            ├── video_title()      title without the server's prefix (5.17)
+            └── upload_to_youtube()                  (5.17)
 
 process_pptx()                     makes one video   (5.6)
 ├── validate_pptx()                                  (5.7)
@@ -574,7 +574,9 @@ process_pptx()                     makes one video   (5.6)
 - 5.14 [`make_tts()` and `make_tts_with_retry()`](#514-make_tts-and-make_tts_with_retry)
 - 5.15 [`probe_duration()`](#515-probe_duration)
 - 5.16 [`srt_time()`](#516-srt_time)
-- *To be written: YouTube functions, `job_registry.py`, `server.py`*
+- 5.17 [The YouTube functions](#517-the-youtube-functions)
+- 5.18 [`job_registry.py`](#518-job_registrypy)
+- 5.19 [`server.py`](#519-serverpy)
 
 ### 5.1 How Python starts the file
 
@@ -689,10 +691,11 @@ action.
        if args.auth:
            authenticate()
        elif args.input:
+           youtube = youtube_service() if args.upload else None
            result = process_pptx(Path(args.input), cfg)
            if args.upload:
                video = Path(result["video"])
-               video_id = upload_to_youtube(video, cfg)
+               video_id = upload_to_youtube(video, cfg, youtube=youtube)
                result["youtube_url"] = f"https://www.youtube.com/watch?v={video_id}"
                save_youtube_url(video, result["youtube_url"])
            print(json.dumps(result, indent=2))
@@ -708,7 +711,9 @@ action.
        sys.exit(1)
    ```
 
-   - `--input --upload` uploads the finished video and saves its link with
+   - `--input --upload` first connects to YouTube with `youtube_service()`, so
+     an expired login stops the run before any work is done. It then makes the
+     video, uploads it with that connection, and saves its link with
      `save_youtube_url()`, the same helper the batch uses.
    - For `--process-next`, `upload` is `True` with `--upload`, `False` with
      `--no-upload`, and `None` with neither. `None` tells `process_next()` to
@@ -2093,6 +2098,640 @@ It converts the seconds to milliseconds, then splits them into hours, minutes,
 seconds and milliseconds with `divmod()`, which gives both the result of a
 division and the remainder.
 
+### 5.17 The YouTube functions
+
+Five functions handle YouTube. They are all in `ppt_youtube_agent.py`.
+
+| Function | Job | Called by |
+|---|---|---|
+| `youtube_service()` | Loads the saved login and connects to YouTube | `authenticate()`, `upload_to_youtube()`, `_upload_videos()` |
+| `authenticate()` | Signs in and shows your channel | `main()` for `--auth` |
+| `video_title()` | Works out a video's YouTube title | `_upload_videos()` |
+| `upload_to_youtube()` | Uploads one video | `_upload_videos()`, `main()` for `--input --upload` |
+| `save_youtube_url()` | Saves the link in a text file next to the video | `_upload_videos()`, `main()` for `--input --upload` |
+
+**Two words used below:**
+
+| Word | Meaning |
+|---|---|
+| **OAuth** | Google's way of letting an app act for you without seeing your password. You sign in on Google's own page, and Google gives the app a *token* |
+| **Token** | A saved permission, kept in `token.json`. It has an *access token*, which works for about an hour, and a *refresh token*, which is used to get a new access token without signing in again. While the app is in Testing mode, the refresh token stops working after 7 days |
+
+#### `youtube_service(interactive=False)`
+
+**Purpose:** returns a connection to the YouTube Data API, using the saved login.
+
+**Input:** `interactive`: whether it may open the browser to sign in. Only
+`authenticate()` passes `True`. **Output:** a YouTube client object, used to
+make requests such as `youtube.videos().insert(...)`.
+
+**Steps**
+
+1. **Check `credentials.json` exists.** It identifies the app to Google (see
+   2.3). If it's missing, stop with `FileNotFoundError`.
+2. **Load `token.json`**, if it exists:
+   ```python
+   creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+   ```
+   An empty or damaged file raises `ValueError`. That's logged as a warning, and
+   the login is treated as missing.
+3. **If the login is valid, use it.** `build("youtube", "v3", credentials=creds)`
+   creates the client. This is the usual case.
+4. **If it has expired, try to renew it** with the refresh token:
+   ```python
+   creds.refresh(Request())
+   ```
+   If Google refuses (`RefreshError`, usually `invalid_grant`), log a warning and
+   treat the login as missing. That happens every 7 days in Testing mode, or if
+   you removed the app's access in your Google account.
+5. **If there is still no valid login:**
+   - `interactive=False` (uploads): stop with the "YouTube login is missing or
+     has expired" message from 2.3.
+   - `interactive=True` (`--auth`): open the browser:
+     ```python
+     flow = InstalledAppFlow.from_client_secrets_file(str(creds_path), SCOPES)
+     creds = flow.run_local_server(port=0)
+     ```
+     `run_local_server()` starts a small web server on your computer. `port=0`
+     lets the system pick a free port. After you sign in, Google sends the
+     browser back to that server with a one-time code, and the library swaps the
+     code for a token.
+6. **Save the login** to `token.json`, then return the client.
+
+`SCOPES`, at the top of the file, lists what the app asks permission for:
+
+| Scope | Allows |
+|---|---|
+| `youtube.upload` | Uploading videos |
+| `youtube.readonly` | Reading your channel's name, which `--auth` shows |
+
+**Notes**
+- Step 6 only runs after a renewal or a new sign-in. A valid login returns at
+  step 3 without rewriting `token.json`.
+- Changing `SCOPES` means you must sign in again: an old token doesn't have the
+  new permission.
+
+#### `authenticate()`
+
+**Purpose:** signs in to YouTube and confirms which channel is connected.
+
+**Steps**
+
+1. Get a client with `youtube_service(interactive=True)`. This opens the
+   browser only if the saved login is missing or can't be renewed.
+2. Ask YouTube for your own channel:
+   ```python
+   svc.channels().list(part="snippet", mine=True).execute()
+   ```
+   `mine=True` means "the channel of the signed-in account". `part="snippet"`
+   asks for its basic details, such as the name.
+3. If no channel comes back, stop: the Google account you signed in with has no
+   YouTube channel.
+4. Log each channel's name and ID:
+   ```
+   Authenticated YouTube channel: <channel name> (UC...)
+   OAuth token saved. You can now upload automatically.
+   ```
+
+**Notes**
+- If the saved login still works, `--auth` doesn't open the browser. It just
+  shows the channel. That makes it a quick way to check the login.
+- This request costs 1 quota unit (see the note on quota below).
+
+#### `video_title(file_name)`
+
+**Purpose:** gives the YouTube title for a presentation.
+
+**Input:** the presentation's file name, as the batch knows it, such as
+`a1b2c3d4_My_Course-Intro.pptx`. **Output:** the title, such as
+`My Course Intro`.
+
+**Steps**
+
+1. Look up the name the file was sent with, with
+   `job_registry.find_original_name()`. The server saves it for every upload
+   (see 4.3). For a file you put in `input_ppt/` yourself there is none, so the
+   file name itself is used.
+2. Remove `.pptx`, turn `_` and `-` into spaces, and cut it to 100 characters,
+   YouTube's limit for titles.
+
+If looking up the name fails, the error is logged and the file name is used, so
+a title problem never stops an upload.
+
+#### `upload_to_youtube(video_path, cfg, title=None, youtube=None)`
+
+**Purpose:** uploads one video and returns its YouTube video ID.
+
+**Input:**
+
+| Parameter | Meaning |
+|---|---|
+| `video_path` | The MP4 to upload |
+| `cfg` | The settings |
+| `title` | The title. If not given, it's made from the video's file name |
+| `youtube` | A client from `youtube_service()`. A batch passes one, so that it signs in once for all its videos. If not given, it gets one itself |
+
+**Output:** the video ID, such as `Ab12Cd34Ef5` (11 characters). The link is
+`https://www.youtube.com/watch?v=<ID>`.
+
+**Steps**
+
+1. **Make the description:** the title, a fixed sentence ("In this video, the
+   presentation slides are narrated in English."), then
+   `channel_description_suffix` from `config.json`. It's cut to 5,000
+   characters, YouTube's limit.
+2. **Make the request body**, from `config.json`:
+
+   | Part | Field | Setting |
+   |---|---|---|
+   | `snippet` | `title`, `description` | Steps above |
+   | | `tags` | `youtube_tags` |
+   | | `categoryId` | `youtube_category_id` |
+   | | `defaultLanguage` | `youtube_language` |
+   | `status` | `privacyStatus` | `youtube_privacy` (`private` if missing) |
+   | | `selfDeclaredMadeForKids` | `made_for_kids` |
+   | | `containsSyntheticMedia` | `contains_synthetic_media` |
+
+3. **Prepare the file** for a *resumable* upload, in pieces of 8 MB:
+   ```python
+   media = MediaFileUpload(str(video_path), mimetype="video/mp4",
+                           chunksize=8 * 1024 * 1024, resumable=True)
+   request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+   ```
+4. **Send it piece by piece.** Each `next_chunk()` sends one piece and logs the
+   progress, such as `YouTube upload: 45.2%`. When the last piece is accepted,
+   `response` holds the new video's details.
+5. Log the link and return the ID.
+
+**Notes**
+- **Quota.** The free YouTube Data API allows 10,000 *units* a day. An upload
+  costs about 1,600, so about 6 uploads a day. Reading the channel costs 1. The
+  count resets at midnight Pacific Time. When it's used up, YouTube answers
+  `quotaExceeded`, and the batch waits for a later day without using up any
+  tries (see 5.5, Stage D).
+- **If the upload fails half way**, this function raises the error. It doesn't
+  try again itself. In a batch, the upload is tried again by a later batch, from
+  the start.
+- Only the video is uploaded. The subtitles (`.srt`) and the thumbnail are not.
+  Uploading them would need more API requests: captions cost 400 quota units
+  each, and custom thumbnails need a verified YouTube account.
+- `selfDeclaredMadeForKids` and `containsSyntheticMedia` are declarations to
+  YouTube. Check they're right for your videos.
+
+#### `save_youtube_url(video, youtube_url)`
+
+**Purpose:** saves the link in a text file next to the video:
+`output_videos/<name>/<name>_youtube_url.txt`.
+
+If the file can't be written, the error is logged but not raised. The upload has
+already succeeded, and the link is also in `jobs.db` (for batches) and in the
+printed result.
+
+**Tested** (earlier, while fixing P5, P7 and P14, with stand-ins for Google):
+
+| Test | Result |
+|---|---|
+| An expired token, checked with Google | `invalid_grant`, then the clear "login is missing or has expired" message |
+| `token.json` empty or missing | The same message for uploads; `--auth` opened the sign-in flow and saved a new token |
+| No internet while renewing | A network error, and no browser |
+| `youtube_privacy` missing | Uploaded as `private` |
+| Real `--auth` | Showed the channel name |
+
+**Notes**
+- **`--input FILE --upload` checks the login before making the video** (fixes
+  P41). Before, it checked only when uploading: with an expired login, the video
+  was made but not uploaded, and as `--input` isn't recorded in `jobs.db`, no
+  batch could retry it. Now it stops at once with the "login is missing or has
+  expired" message.
+
+### 5.18 `job_registry.py`
+
+**Purpose:** keeps the history of every presentation a batch has handled, in a
+small database file, `jobs.db`. The batch uses it to spot duplicates, to know
+which uploads to try again, and `/jobs/...` uses it to answer questions.
+
+`jobs.db` is a **SQLite** database: a whole database in one file, built into
+Python, with no server to install. The code talks to it in SQL, the standard
+language for databases.
+
+**Called by:** `_process_batch()` and its helpers in `ppt_youtube_agent.py`,
+`video_title()`, and `server.py`.
+
+#### The tables
+
+**`jobs`**: one row per presentation a batch registered.
+
+| Column | Holds | Set by |
+|---|---|---|
+| `job_id` | A unique ID, such as `6f00b89c-...` (a UUID) | `register_job()` |
+| `filename` | The file name in `input_ppt/` when it was registered | `register_job()` |
+| `file_hash` | The SHA-256 fingerprint of the file's contents | `register_job()` |
+| `status` | `processing`, `success` or `failed` | `register_job()`, `update_job_status()` |
+| `created_at` | When it was registered, in UTC, such as `2026-12-30T14:02:35+00:00` | `register_job()` |
+| `output_path` | The video's path | `update_job_status()` |
+| `stored_path` | Where the presentation is now: `processed/`, `failed/`, or empty if deleted | `update_job_stored_path()` |
+| `error` | Why making the video failed | `update_job_status()` |
+| `upload_status` | `not_requested`, `pending`, `uploading`, `success` or `failed` | `update_upload_status()` |
+| `youtube_url` | The video's YouTube link | `update_upload_status()` |
+| `upload_error` | Why the last upload failed | `update_upload_status()` |
+| `upload_attempts` | How many failed uploads counted as a try (at most 3 are made) | `update_upload_status()` |
+
+**`original_names`**: one row per file sent to the server.
+
+| Column | Holds |
+|---|---|
+| `stored_name` | The name with the random prefix, such as `a1b2c3d4_MyFile.pptx` |
+| `original_name` | The name it was sent with, `MyFile.pptx` |
+| `created_at` | When it was received |
+
+There's also an **index** on `file_hash` and `created_at`: a sorted list that
+lets the duplicate check find matching rows without reading every row.
+
+#### Settings at the top
+
+| Name | Value | Meaning |
+|---|---|---|
+| `DB_PATH` | `jobs.db` in the project folder | Where the database is |
+| `MAX_UPLOAD_ATTEMPTS` | `3` | Failed upload tries before giving up |
+| `UPLOAD_RETRY_DAYS` | `7` | Only videos made in this many days are retried |
+
+#### The functions
+
+**Files**
+
+| Function | What it does |
+|---|---|
+| `calculate_file_hash(file_path)` | Reads the file in 1 MB pieces and returns its SHA-256 fingerprint, 64 characters. Reading in pieces means a large file is never loaded into memory at once |
+| `move_job_file(source_path, destination_dir, job_id)` | Moves a presentation into `processed/`, `failed/` or `duplicates/`, renaming it `<name>_<first 8 characters of job_id>.pptx`. Creates the folder if needed. Raises `FileExistsError` rather than replace a file |
+
+**Connecting**
+
+`get_connection()` is used as `with get_connection() as connection:` by every
+function below:
+
+1. Open `jobs.db`. `timeout=30` means: if another program is writing to it,
+   wait up to 30 seconds instead of failing at once.
+2. `row_factory = sqlite3.Row` makes each row readable by column name, as in
+   `row["status"]`.
+3. When the `with` block ends normally, **commit**: save the changes. If it ends
+   with an error, **roll back**: undo every change made in the block, so the
+   database is never left half updated. Either way, close the connection.
+
+**Setting up**
+
+`initialize_database()` makes sure the tables exist and are up to date. It's
+called when the server starts and at the start of every batch, so it must be
+safe to run many times:
+
+1. `CREATE TABLE IF NOT EXISTS jobs (...)`: create the table only if it's
+   missing.
+2. `PRAGMA table_info(jobs)` lists the columns the table has. Each column added
+   since the first version (`stored_path`, `upload_status`, `error`,
+   `youtube_url`, `upload_error`, `upload_attempts`) is added with
+   `ALTER TABLE ... ADD COLUMN` if it's missing. Existing rows are kept; they
+   get the column's default value.
+3. Create the index and the `original_names` table if they're missing.
+
+This is how a `jobs.db` from an older version is upgraded in place.
+
+**Registering a job**
+
+`register_job(filename, file_hash, stored_path)` checks for a duplicate and
+registers the file, **as one step**:
+
+```python
+connection.execute("BEGIN IMMEDIATE")
+existing_job = connection.execute("""
+    SELECT * FROM jobs
+    WHERE file_hash = ? AND created_at >= ?
+      AND status IN ('processing', 'success')
+    ORDER BY created_at DESC LIMIT 1
+""", (file_hash, cutoff_time)).fetchone()
+```
+
+1. `BEGIN IMMEDIATE` takes the database's write lock **before** checking. Two
+   programs registering the same file at the same moment therefore can't both
+   see "no duplicate" and both register it.
+2. Look for a job with the same fingerprint, from the last 24 hours, that is
+   `processing` or `success`. A `failed` job doesn't count, so a fixed file can
+   be tried again at once.
+3. Found: return `(False, that job)`. Not found: insert a new row with status
+   `processing`, and return `(True, new job ID)`.
+
+The `?` marks are filled in by SQLite from the values after the SQL. Never
+building SQL by pasting values into the text keeps it safe from file names that
+contain quotes.
+
+**Updating a job**
+
+| Function | What it does |
+|---|---|
+| `update_job_status(job_id, status, output_path=None, error=None)` | Sets `status`, `output_path` and `error`. Only `processing`, `success` and `failed` are allowed |
+| `update_job_stored_path(job_id, stored_path)` | Records where the presentation is now (`None` if it was deleted) |
+| `update_upload_status(job_id, upload_status, youtube_url=None, error=None, count_attempt=False)` | Sets `upload_status` and `upload_error`. `youtube_url` is kept once set. `count_attempt=True` adds one to `upload_attempts` |
+
+Each raises `ValueError` if the job ID doesn't exist or the status isn't
+allowed.
+
+**Cleaning up and retrying**
+
+| Function | What it does |
+|---|---|
+| `fail_interrupted_jobs()` | Marks work left by a run that stopped as `failed`, with a reason (see 5.5, Stage A). Returns how many jobs and uploads it changed |
+| `find_uploads_to_retry()` | Lists the failed uploads that may be tried again, oldest first (see 5.5, Stage D) |
+| `stop_upload_retries(job_id, reason)` | Sets `upload_attempts` to the maximum, so that upload is never tried again, and records why |
+
+**Looking things up**
+
+| Function | Returns | Used by |
+|---|---|---|
+| `find_recent_duplicate(file_hash)` | The newest `processing` or `success` job with that fingerprint from the last 24 hours, or `None` | `/jobs/...`, to say what a duplicate was a copy of |
+| `find_latest_job_by_filename(filename)` | The newest job registered under that name, or `None` | `/jobs/...` |
+| `save_original_name(stored_name, original_name)` | Nothing; saves the name a file was sent to the server with | `/upload-and-process` |
+| `find_original_name(stored_name)` | That name, or `None` | `video_title()` |
+
+#### Looking inside `jobs.db` yourself
+
+The `sqlite3` program comes with macOS. Run it from the project folder:
+
+```bash
+# The last 5 jobs
+sqlite3 -header -column jobs.db \
+  "SELECT filename, status, upload_status, youtube_url, created_at
+   FROM jobs ORDER BY created_at DESC LIMIT 5"
+
+# Failed jobs and why
+sqlite3 -header -column jobs.db \
+  "SELECT filename, error FROM jobs WHERE status = 'failed'"
+
+# Failed uploads, their tries and why
+sqlite3 -header -column jobs.db \
+  "SELECT filename, upload_attempts, upload_error FROM jobs WHERE upload_status = 'failed'"
+```
+
+Only read it this way. To change it, use the application: editing rows by hand
+can make the duplicate check or the retries behave unexpectedly.
+
+**Notes**
+- Times are stored in UTC as text in one fixed format, so comparing them as text
+  (`created_at >= ?`) gives the right order.
+- `jobs.db` is never cleaned up. Each job is one small row, so it stays small
+  for years.
+- Deleting `jobs.db` is safe while no batch is running: it's created again,
+  empty. You lose the history, the duplicate check forgets everything, and
+  failed uploads are no longer retried.
+
+### 5.19 `server.py`
+
+**Purpose:** a small local web server, so that other programs, such as n8n or
+`curl`, can start batches and send presentations. Section 4.3 explains how to
+*use* each endpoint; this section explains the code.
+
+It's built with **FastAPI**, a library for writing web servers in Python, and
+run by **uvicorn**, the program that listens for requests and hands them to
+FastAPI.
+
+#### Starting
+
+`./start_agent.sh` runs:
+
+```bash
+python -m uvicorn server:app --host 127.0.0.1 --port 8000
+```
+
+| Part | Meaning |
+|---|---|
+| `server:app` | Load `server.py` and serve the object called `app` in it |
+| `--host 127.0.0.1` | Only answer requests from this computer |
+| `--port 8000` | Listen on port 8000, so the address is `http://127.0.0.1:8000` |
+
+When uvicorn loads `server.py`, the code at the top runs **once**:
+
+```python
+app = FastAPI(title="PPT-to-YouTube Agent", version="1.0")
+setup_logging()
+cfg = load_config()
+job_registry.initialize_database()
+```
+
+1. Create the FastAPI app. The title appears on the `/docs` page.
+2. Set up logging first, so any warning about `config.json` is logged.
+3. Load `config.json`. If it has a problem, the server doesn't start, and the
+   problem is shown.
+4. Make sure `jobs.db` is ready.
+
+#### How an endpoint is written
+
+```python
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "ppt-to-youtube-agent"}
+```
+
+`@app.get("/health")` is a *decorator*: it tells FastAPI to call the function
+below for a `GET` request to `/health`. FastAPI turns the returned dictionary
+into JSON. `@app.post(...)` does the same for `POST` requests.
+
+These functions are plain `def`, not `async def`, so FastAPI runs each request
+in a separate worker thread. A long batch therefore doesn't stop the server from
+answering other requests, such as `/health` or `/jobs/...`.
+
+FastAPI also builds the `/docs` page by itself, from these functions and their
+descriptions.
+
+#### `POST /process-next`: `run_queue()`
+
+Calls `process_next()` and returns its result. If it raises an error, the reply
+is error `500` with the message.
+
+The request waits until the batch has finished, which can take many minutes.
+That's why the n8n workflow allows its request up to 1 hour.
+
+#### `POST /upload-and-process`: `upload_and_process()`
+
+1. **Check the name** ends in `.pptx`. If not: error `400`.
+2. **Choose a stored name** with a random prefix:
+   ```python
+   stored_name = f"{uuid.uuid4().hex[:8]}_{Path(file.filename).name}"
+   ```
+   `Path(...).name` keeps only the last part of the name the sender gave, so a
+   name like `../../secret.pptx` can't place the file outside `input_ppt/`.
+3. **Save the upload** to `input_ppt/uploads/<stored name>`.
+4. **Check it** with `validate_pptx()`. If it isn't a readable presentation, move
+   it to `input_ppt/failed/` and reply `400` with the reason.
+5. **Save the original name** with `job_registry.save_original_name()`, for the
+   YouTube title.
+6. **Move it into `input_ppt/`** with `replace()`. A move within one disk happens
+   in one step, so a batch never sees it half written.
+7. **Queue a background batch**: `background_tasks.add_task(run_batch_in_background)`.
+   FastAPI runs it **after** sending the reply.
+8. **Reply** at once with `202 Accepted`, the stored name and `status_url`.
+
+`status_code=202` in the decorator sets the reply code. 202 means "accepted, but
+not finished".
+
+#### `run_batch_in_background()`
+
+Runs after an upload has been answered:
+
+```python
+while True:
+    result = process_next(log_busy=False)
+    if result.get("status") != "busy":
+        return
+    ...
+    time.sleep(BATCH_RETRY_SECONDS)
+```
+
+1. Start a batch. If none was running, the batch processes the new file (and
+   anything else waiting) and the task ends.
+2. If another batch is running, log once that the file will be processed when it
+   finishes, wait `BATCH_RETRY_SECONDS` (5), and try again.
+3. After `BATCH_MAX_WAIT_SECONDS` (2 hours), log a warning and stop. The file
+   stays in `input_ppt/` for the next batch.
+
+Any error is logged with its traceback. There's no one to reply to: the reply
+was sent before the task started.
+
+#### `GET /jobs/{file name}`: `job_status()`
+
+`{file_name}` in the address becomes the function's `file_name` parameter.
+
+1. **Check the name.** It must be a plain file name ending in `.pptx`, with no
+   folder in it. If not: `400`.
+2. **Look in `jobs.db`** with `find_latest_job_by_filename()`. Found: reply with
+   `job_reply(job)`. That covers `processing`, `success` and `failed`.
+3. **Look in the folders**, for files no batch has registered:
+
+   | Found in | Status |
+   |---|---|
+   | `input_ppt/<name>` | `queued` |
+   | `input_ppt/duplicates/<stem>_*.pptx` | `duplicate`, plus `duplicate_of`: the earlier job with the same fingerprint |
+   | `input_ppt/failed/<name>` | `rejected` |
+
+4. **Look in `jobs.db` once more.** A batch may have registered the file while
+   the folders were being checked.
+5. Nothing found: `404`.
+
+`job_reply(job)` turns a `jobs` row into the reply, leaving out empty fields.
+
+`glob.escape(stem)` is used in the duplicates search because a file name can
+contain characters such as `[` that `glob` would otherwise treat as a pattern.
+
+**Notes**
+- `cfg` is read once, when the server starts. `process_next()` reads
+  `config.json` again for every batch, so most changes apply at once. But
+  `/upload-and-process` and `/jobs/...` use the folders from start-up: restart
+  the server after changing `input_dir`.
+- There's no password. Anything that can reach the server can use it, which is
+  why it only listens on `127.0.0.1`.
+- The `version="1.0"` shown on `/docs` is fixed text. It isn't updated.
+
+---
+
+## 6. Data and folders
+
+Where everything the application uses and makes is kept.
+
+```
+PPT_To_YouTube_Agent/
+├── input_ppt/                  presentations waiting to be made into videos
+│   ├── uploads/                files arriving through the server
+│   ├── processed/              made into a video: <name>_<job id>.pptx
+│   ├── failed/                 the video couldn't be made, or not a valid file
+│   └── duplicates/             already processed in the last 24 hours
+├── work/                       temporary files while a video is being made
+│   ├── <name>_<time>_<random>/ one folder per run; deleted after success
+│   └── process_next.lock       held while a batch runs (5.5a)
+├── output_videos/
+│   └── <name>/                 <name>_2/, <name>_3/ ... if it already exists
+│       ├── <name>.mp4                  the video
+│       ├── <name>.srt                  subtitles
+│       ├── <name>_thumbnail.jpg        the first slide, 1280 × 720
+│       └── <name>_youtube_url.txt      the link, once uploaded
+├── logs/
+│   ├── agent.log               the newest log lines
+│   └── agent.log.1 ... .3      older logs, up to 5 MB each
+├── jobs.db                     the job history (5.18)
+├── config.json                 the settings (4.2)
+├── credentials.json            identifies the app to Google (2.3). PRIVATE
+├── token.json                  your saved YouTube login. PRIVATE
+└── .ytagent/                   the Python environment (2.2)
+```
+
+### 6.1 The life of one presentation
+
+```
+you or the server put MyFile.pptx in input_ppt/
+        │
+        ▼  a batch starts (./run_once.sh, the server, n8n)
+registered in jobs.db: processing
+        │
+        ├─ same file in the last 24 hours ─► input_ppt/duplicates/
+        │
+        ▼
+work/MyFile_<time>_<random>/   PDF, slide images, audio, clips
+        │
+        ├─ fails ─► jobs.db: failed, with the error
+        │           input_ppt/failed/MyFile_<id>.pptx
+        │           work folder kept, to see what went wrong
+        │
+        ▼
+output_videos/MyFile/   video, subtitles, thumbnail
+jobs.db: success
+input_ppt/processed/MyFile_<id>.pptx   (or deleted: delete_input_after_success)
+work folder deleted
+        │
+        ▼  only if the batch uploads
+jobs.db: upload_status uploading ─► success: youtube_url saved,
+                                              <name>_youtube_url.txt written
+                                └─► failed: tried again by a later batch
+```
+
+### 6.2 What each item is, and what you can delete
+
+| Item | Made by | In git? | Safe to delete? |
+|---|---|---|---|
+| `input_ppt/` (the folder) | You. An empty `.gitkeep` file keeps it in git | Only `.gitkeep` | No, but you can empty its subfolders |
+| `input_ppt/processed/`, `failed/`, `duplicates/` | Batches | No | Yes, once you don't need the presentations. Their history stays in `jobs.db` |
+| `input_ppt/uploads/` | The server | No | Yes, while the server isn't receiving a file |
+| `work/<run folders>` | `process_pptx()` | No | Yes, while no batch is running. Only failed runs leave one now |
+| `work/process_next.lock` | `batch_lock()` | No | Only while no batch is running. It's made again |
+| `output_videos/` | `process_pptx()` | No | Yes, once uploaded or copied elsewhere. A failed upload can't be retried if its video is gone |
+| `logs/` | `setup_logging()` | No | Yes. A new log is started |
+| `jobs.db` | `job_registry.py` | No | While no batch is running. See the note in 5.18 for what you lose |
+| `config.json` | You | Yes | No: the application won't start without it |
+| `credentials.json` | You, from Google Cloud | **Never** | It's needed to sign in. Download it again from Google Cloud if lost |
+| `token.json` | `--auth` | **Never** | Yes: run `./authenticate_youtube.sh` to sign in again |
+| `.ytagent/` | You (2.2) | No | Only to rebuild it: run the commands in 2.2 again |
+| `ppts/` | You: your test presentations | No (untracked) | It's yours. The application never reads it |
+
+"In git?" follows `.gitignore`, which lists the folders and files git must never
+commit.
+
+### 6.3 Private files
+
+| File | Why it's private | If it leaks |
+|---|---|---|
+| `token.json` | Lets anyone upload to your channel | In your Google Account, under **Security**, remove this app's access, then sign in again |
+| `credentials.json` | Identifies your Google Cloud app | Delete the OAuth client in Google Cloud and create a new one |
+| `logs/` | Contains file names and paths. Logs from before the P19 fix also contain a used sign-in code | Low risk; delete old logs if you share the computer |
+
+Both secret files are in `.gitignore`, so `git add .` can't commit them by
+accident.
+
+### 6.4 Keeping disk use down
+
+The application cleans up its own temporary files: work folders are deleted
+after success, and the logs are capped at about 20 MB. What grows is:
+
+- `output_videos/`: every video, about 1 MB for each minute of video at the
+  current settings (measured on the two test decks). Delete or move old ones.
+- `input_ppt/processed/` and the other subfolders: a copy of every presentation.
+  Set `"delete_input_after_success": true` to delete presentations once their
+  video is made.
+
+
 ---
 
 ## 7. Known problems and improvements
@@ -2142,3 +2781,4 @@ refer to it.
 | P38 | The server's `/upload-and-process` didn't use the batch lock, so a batch running at the same time could pick up its file | `server.py` | Fixed |
 | P39 | The reason a job failed wasn't stored in `jobs.db`, so `/jobs/...` could only say `failed`. Now stored and shown | `process_next()`, `job_registry.py` | Fixed |
 | P40 | A video made from a server upload got the random prefix in its YouTube title, such as "616e96c5 Cybersecurity Hygiene Test". Now the server saves the original name, and the title uses it | `video_title()`, `server.py` | Fixed |
+| P41 | `--input FILE --upload` checked the YouTube login only after making the video, so with an expired login the video was made but not uploaded, and couldn't be retried. Now the login is checked first | `main()` | Fixed |
