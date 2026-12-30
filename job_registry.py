@@ -148,6 +148,16 @@ def initialize_database():
             ON jobs (file_hash, created_at)
         """)
 
+        # The name a file had when it was sent to the server, before
+        # the random prefix was added (used for the YouTube title).
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS original_names (
+                stored_name TEXT PRIMARY KEY,
+                original_name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
 
 def register_job(
     filename: str,
@@ -338,31 +348,6 @@ def stop_upload_retries(job_id: str, reason: str):
         )
 
 
-def find_recent_failed_job(file_hash: str):
-    """
-    Find the most recent failed job with identical
-    file contents within the previous 24 hours.
-    """
-    cutoff_time = (
-        datetime.now(timezone.utc) - timedelta(hours=24)
-    ).isoformat()
-
-    with get_connection() as connection:
-        job = connection.execute(
-            """
-            SELECT *
-            FROM jobs
-            WHERE file_hash = ?
-              AND created_at >= ?
-              AND status = 'failed'
-            ORDER BY created_at DESC
-            LIMIT 1
-            """,
-            (file_hash, cutoff_time),
-        ).fetchone()
-
-    return dict(job) if job else None
-
 def find_recent_duplicate(file_hash: str):
     """
     Find an identical presentation submitted within
@@ -482,3 +467,27 @@ def update_upload_status(
 
         if cursor.rowcount == 0:
             raise ValueError(f"Job not found: {job_id}")
+
+
+def save_original_name(stored_name: str, original_name: str):
+    """Remember the name a file was sent to the server with."""
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO original_names
+                (stored_name, original_name, created_at)
+            VALUES (?, ?, ?)
+            """,
+            (stored_name, original_name, datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def find_original_name(stored_name: str) -> str | None:
+    """The name a file was sent to the server with, or None."""
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT original_name FROM original_names WHERE stored_name = ?",
+            (stored_name,),
+        ).fetchone()
+
+    return row["original_name"] if row else None

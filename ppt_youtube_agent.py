@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, json, logging, re, shutil, signal, subprocess, sys, time
+import argparse, json, logging, logging.handlers, re, shutil, signal, subprocess, sys, time
 from pathlib import Path
 import os
 
@@ -7,7 +7,6 @@ import pymupdf
 import edge_tts
 import asyncio
 from pptx import Presentation
-from pptx.exc import PackageNotFoundError
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -144,15 +143,33 @@ def load_config():
         cfg[key] = str((BASE / cfg[key]).resolve())
     return cfg
 
+# When agent.log reaches LOG_MAX_BYTES it is renamed agent.log.1 (older
+# ones move up to .2 and .3) and a new agent.log is started, so the logs
+# never take more than about 4 x 5 MB.
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUP_COUNT = 3
+
+
 def setup_logging():
     log_dir = BASE / "logs"
     log_dir.mkdir(exist_ok=True)
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_dir / "agent.log",
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
-        handlers=[logging.FileHandler(log_dir / "agent.log", encoding="utf-8"), logging.StreamHandler(sys.stdout)],
+        handlers=[file_handler, logging.StreamHandler(sys.stdout)],
         force=True,
     )
+    # The Google sign-in library logs the sign-in address and, when you
+    # come back from the browser, the one-time code. Keep both out of the
+    # log. The address is still printed on screen, for when the browser
+    # doesn't open by itself.
+    logging.getLogger("google_auth_oauthlib.flow").setLevel(logging.WARNING)
 
 def clean_text(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
@@ -571,7 +588,7 @@ def subtitle_cues(scripts: list[str], durations: list[float], pause: float) -> l
     return cues
 
 
-def build_video(pptx_path: Path, scripts: list[str], slide_images: list[Path], work: Path, out_mp4: Path, cfg: dict):
+def build_video(scripts: list[str], slide_images: list[Path], work: Path, out_mp4: Path, cfg: dict):
     ffmpeg = find_ffmpeg()
     audio_dir = work / "audio"
     segment_dir = work / "segments"
@@ -604,7 +621,6 @@ def build_video(pptx_path: Path, scripts: list[str], slide_images: list[Path], w
             str(segment)
         ]
         run_command(cmd, f"FFmpeg making the clip for slide {i}", FFMPEG_CLIP_TIMEOUT)
-        # raise RuntimeError("TEST: Simulated video generation failure")
         segment_paths.append(segment)
 
     concat_file = work / "concat.txt"
@@ -688,6 +704,21 @@ def youtube_service(interactive: bool = False):
 
     token_path.write_text(creds.to_json(), encoding="utf-8")
     return build("youtube", "v3", credentials=creds)
+
+def video_title(file_name: str) -> str:
+    """
+    The YouTube title for a presentation: its name without .pptx, with
+    _ and - as spaces. A file sent to the server is stored with a random
+    prefix (a1b2c3d4_MyFile.pptx); the title uses the name it was sent
+    with instead, which the server saved in jobs.db.
+    """
+    try:
+        original = job_registry.find_original_name(file_name) or file_name
+    except Exception:
+        logging.exception("Could not look up the original name of %s", file_name)
+        original = file_name
+    return Path(original).stem.replace("_", " ").replace("-", " ").strip()[:100]
+
 
 def upload_to_youtube(video_path: Path, cfg: dict, title: str | None = None, youtube=None):
     """
@@ -825,7 +856,7 @@ def process_pptx(pptx_path: Path, cfg: dict):
     # Generate the video and supporting files in the temporary work directory first.
     temp_out = work / f"{pptx_path.stem}.mp4"
 
-    build_video(pptx_path, scripts, images, work, temp_out, cfg)
+    build_video(scripts, images, work, temp_out, cfg)
 
     # Only create the final output folder after video generation succeeds.
     presentation_output_dir = claim_output_folder(Path(cfg["output_dir"]), pptx_path.stem)
@@ -845,6 +876,11 @@ def process_pptx(pptx_path: Path, cfg: dict):
     shutil.move(str(temp_thumbnail), str(final_thumbnail))
 
     logging.info("Video created: %s", out)
+
+    # The work folder (PDF, slide images, audio, clips) is only needed
+    # to find out what went wrong, so it is kept when a run fails and
+    # deleted when it succeeds.
+    shutil.rmtree(work, ignore_errors=True)
 
     return {
         "video": str(out),
@@ -963,10 +999,10 @@ def _process_batch(cfg, upload, max_workers):
     input_dir = Path(cfg["input_dir"])
     input_dir.mkdir(parents=True, exist_ok=True)
 
-    candidates = sorted(
+    candidates = ready_files(sorted(
         p for p in input_dir.glob("*.pptx")
         if not p.name.startswith("~$")
-    )
+    ))
 
     # Uploads that failed in an earlier batch, to try again (P4).
     retries = _find_uploads_to_retry() if upload else []
@@ -1137,6 +1173,52 @@ def _process_batch(cfg, upload, max_workers):
     return reply
 
 
+# A file changed less than this many seconds ago may still be being
+# copied into input_ppt/. It is measured twice, STILL_COPYING_WAIT
+# seconds apart, and left for the next batch if it is still changing.
+RECENT_CHANGE_SECONDS = 10
+STILL_COPYING_WAIT = 2
+
+
+def ready_files(paths: list[Path]) -> list[Path]:
+    """
+    Leave out files that are still being copied in.
+
+    Only recently changed files are checked, so a batch waits only when
+    there is a new file. A file sent to the server arrives in one step,
+    so it doesn't change between the two looks and is processed at once.
+    """
+    def snapshot(path):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    now = time.time()
+    recent = {}
+    for path in paths:
+        info = snapshot(path)
+        if info and now - max(info[1], info[2]) / 1e9 < RECENT_CHANGE_SECONDS:
+            recent[path] = info
+
+    if not recent:
+        return paths
+
+    time.sleep(STILL_COPYING_WAIT)
+
+    ready = []
+    for path in paths:
+        if path in recent and snapshot(path) != recent[path]:
+            logging.info(
+                "%s is still being copied. It will be processed by the next batch.",
+                path.name,
+            )
+            continue
+        ready.append(path)
+    return ready
+
+
 def _record_failed_job(pptx: Path, job_id: str, exc: Exception, input_dir: Path, results: list) -> None:
     """Mark a job failed, with its reason, and move its file to failed/."""
     logging.error("Failed processing %s: %s", pptx.name, exc)
@@ -1280,7 +1362,9 @@ def _upload_videos(items: list[dict], cfg: dict) -> None:
         record(item, "uploading")
 
         try:
-            video_id = upload_to_youtube(item["video"], cfg, youtube=youtube)
+            video_id = upload_to_youtube(
+                item["video"], cfg, title=video_title(item["file"]), youtube=youtube
+            )
 
         except Exception as exc:
             if _is_youtube_limit_error(exc):
