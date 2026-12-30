@@ -8,6 +8,7 @@
   "video_width": 1920,
   "video_height": 1080,
   "fps": 25,
+  "slide_pause_seconds": 0.5,
   "youtube_privacy": "private",
   "youtube_category_id": "27",
   "youtube_language": "en",
