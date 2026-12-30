@@ -49,7 +49,8 @@ Everything runs on your own computer except two online services:
 | `config.json` | Settings: voice, video size, YouTube privacy and so on |
 | `n8n_workflow.json` | An optional n8n automation that calls the server every 10 minutes |
 | `*.sh` | Shortcut scripts for Mac and Linux |
-| `*.bat` | Shortcut scripts for Windows |
+| `*.bat` | The same shortcut scripts for Windows |
+| `README.md` | A short introduction, pointing to this guide |
 | `credentials.json` | Identifies the app to Google. Private, never commit it |
 | `token.json` | Your saved YouTube login. Private, never commit it |
 
@@ -169,18 +170,24 @@ Run every command from the project folder.
 | Purpose | Command | Stops by itself? | Uploads? |
 |---|---|---|---|
 | Make videos for every file in `input_ppt/` | `./run_once.sh` | Yes | Only if `auto_upload` is `true` |
-| Make videos and upload them | `.ytagent/bin/python ppt_youtube_agent.py --process-next --upload` | Yes | Yes |
+| Make videos and upload them | `./run_and_upload.sh` | Yes | Yes |
 | Make one video from any file | `.ytagent/bin/python ppt_youtube_agent.py --input "path/to/file.pptx"` | Yes | No |
 | Log in to YouTube | `./authenticate_youtube.sh` | Yes | No |
 | Start the server | `./start_agent.sh` | No, press `Ctrl+C` | Only if `auto_upload` is `true` |
 | Automate with n8n | Import `n8n_workflow.json` into n8n | No | Only if `auto_upload` is `true` |
 
-The shortcut scripts are thin wrappers. `./run_once.sh` goes to the project
-folder, activates `.ytagent` and runs:
+The shortcut scripts are thin wrappers. Each one goes to the project folder,
+activates `.ytagent` and runs one command:
 
-```bash
-python ppt_youtube_agent.py --process-next
-```
+| Script | Runs |
+|---|---|
+| `run_once.sh` | `python ppt_youtube_agent.py --process-next` |
+| `run_and_upload.sh` | `python ppt_youtube_agent.py --process-next --upload` |
+| `authenticate_youtube.sh` | `python ppt_youtube_agent.py --auth`, then waits for Enter |
+| `start_agent.sh` | `python -m uvicorn server:app --host 127.0.0.1 --port 8000` |
+
+On Windows, use the `.bat` file with the same name, such as `run_once.bat`.
+They do the same, using `.ytagent\Scripts\activate`.
 
 ### 3.2 A first run
 
@@ -370,7 +377,9 @@ To see every available voice:
 | `contains_synthetic_media` | `false` | Whether the videos contain realistic AI-generated content. The narration is AI-generated, so check YouTube's disclosure rules before publishing publicly |
 
 The video title is the presentation's file name, with `_` and `-` replaced by
-spaces. `Renewable_Energy_Basics.pptx` becomes "Renewable Energy Basics".
+spaces. `Renewable_Energy_Basics.pptx` becomes "Renewable Energy Basics". For a
+file sent to the server, it's the name it was sent with, without the random
+prefix (see 4.3).
 
 **Processing**
 
@@ -415,6 +424,8 @@ try them in the browser.
   ```
   The prefix stops two files with the same name overwriting each other. The
   output folder gets the same prefix.
+- **The name it was sent with is saved** in `jobs.db`, in the `original_names`
+  table, so the YouTube title doesn't include the prefix.
 - **The video is made by a normal batch**, which the endpoint starts in the
   background. So uploads get the same duplicate check, `jobs.db` record and
   worker limit as every other batch.
@@ -504,11 +515,13 @@ main()
     ├── batch_lock()               one batch at a time (5.5a)
     ├── job_registry functions     job history       (5.x, to be written)
     └── _process_batch()           the batch itself  (5.5)
+        ├── ready_files()          skip files being copied (5.5, Stage A)
         ├── process_pptx()         once per file, 2 at a time
         ├── _record_failed_job()   video failed      (5.5, Stage C)
         ├── _finish_successful_job()  video made     (5.5, Stage C)
         ├── _find_uploads_to_retry()  when uploading (5.5, Stage D)
         └── _upload_videos()       when uploading    (5.5, Stage D)
+            ├── video_title()      title without the server's prefix
             └── upload_to_youtube()                  (5.x, to be written)
 
 process_pptx()                     makes one video   (5.6)
@@ -797,13 +810,19 @@ purpose: `"max_workers": true` is a mistake, not 1.
 ```python
 log_dir = BASE / "logs"
 log_dir.mkdir(exist_ok=True)
+file_handler = logging.handlers.RotatingFileHandler(
+    log_dir / "agent.log",
+    maxBytes=LOG_MAX_BYTES,        # 5 MB
+    backupCount=LOG_BACKUP_COUNT,  # 3
+    encoding="utf-8",
+)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[logging.FileHandler(log_dir / "agent.log", encoding="utf-8"),
-              logging.StreamHandler(sys.stdout)],
+    handlers=[file_handler, logging.StreamHandler(sys.stdout)],
     force=True,
 )
+logging.getLogger("google_auth_oauthlib.flow").setLevel(logging.WARNING)
 ```
 
 1. Create the `logs/` folder if it doesn't exist.
@@ -813,22 +832,48 @@ logging.basicConfig(
    |---|---|
    | `level=logging.INFO` | Show `INFO`, `WARNING` and `ERROR` messages, but not `DEBUG` |
    | `format=...` | Each line looks like `2026-12-15 21:20:32,544 \| INFO \| Video created: ...` |
-   | `FileHandler(...)` | Add each line to the end of `logs/agent.log` |
+   | `RotatingFileHandler(...)` | Add each line to the end of `logs/agent.log`, and start a new file when it reaches 5 MB (see below) |
    | `StreamHandler(sys.stdout)` | Also print each line in the terminal |
    | `force=True` | Replace any logging setup that already exists |
 
+3. **Keep the Google sign-in details out of the log.** The sign-in library
+   writes its messages under its own name, `google_auth_oauthlib.flow`. Raising
+   that name to `WARNING` hides its `INFO` messages, which hold the sign-in
+   address and the one-time code. Its warnings and errors are still logged.
+
 After this, any code can write a log line with `logging.info("...")`,
 `logging.warning("...")` or `logging.error("...")`.
+
+**How the log is rotated**
+
+When `agent.log` reaches 5 MB:
+
+```
+agent.log.2  →  agent.log.3   (the old agent.log.3 is deleted)
+agent.log.1  →  agent.log.2
+agent.log    →  agent.log.1
+(new, empty)    agent.log
+```
+
+So the logs never take more than about 20 MB, and the newest lines are always in
+`agent.log`. The limits are `LOG_MAX_BYTES` and `LOG_BACKUP_COUNT`, just above
+`setup_logging()`.
 
 **Notes**
 - `main()` and then `process_next()` both call `setup_logging()` and
   `load_config()`, so a `--process-next` run does each twice. It's harmless,
   but unnecessary.
-- `agent.log` is never cleared or rotated, so it grows forever (P18).
-- Messages from libraries go into the same log. When you log in, it stores the
-  Google sign-in address and its one-time code. The code expires quickly and
-  `logs/` isn't committed to git, so the risk is low, but the log shouldn't be
-  shared (P19).
+- **The log no longer grows for ever** (fixes P18).
+- **The sign-in address and one-time code are no longer logged** (fixes P19).
+  The address is still printed on screen, for when the browser doesn't open by
+  itself. Lines logged before this fix are still in older logs: delete
+  `logs/agent.log` if you want them gone.
+- If the server and a terminal command run at the same time, they share
+  `agent.log`. When one of them starts a new file, the other may keep writing to
+  `agent.log.1` until it next calls `setup_logging()`. No lines are lost.
+- Tested: 300 lines with a 2,000-byte limit gave exactly `agent.log` and three
+  older files, with the newest line in `agent.log`. Sign-in messages didn't
+  reach the file, and the library's warnings still did.
 
 ### 5.5 `process_next()`
 
@@ -941,9 +986,30 @@ candidates = sorted(
    Subfolders such as `processed/` aren't searched.
 4. Skip files starting with `~$`. PowerPoint creates these temporary files while
    a presentation is open.
-5. If this batch uploads, find the failed uploads that may be tried again
+5. **Skip files that are still being copied in**, with `ready_files()` (below).
+   They're left for the next batch.
+6. If this batch uploads, find the failed uploads that may be tried again
    (`_find_uploads_to_retry()`, see Stage D).
-6. If there are no files and no uploads to retry, return `"idle"`.
+7. If there are no files and no uploads to retry, return `"idle"`.
+
+**How `ready_files()` spots a file that is still being copied**
+
+1. Look at each file's size and its last-change times. A file changed in the
+   last `RECENT_CHANGE_SECONDS` (10) seconds is *recent*.
+2. If no file is recent, stop: there is nothing to wait for.
+3. Otherwise, wait `STILL_COPYING_WAIT` (2) seconds and look at the recent files
+   again. A file whose size or times have changed is still being written. It is
+   left out, and this is logged:
+   ```
+   MyFile.pptx is still being copied. It will be processed by the next batch.
+   ```
+
+A file sent to the server is moved into `input_ppt/` in one step, so it is
+recent but doesn't change, and it is processed after the 2-second check.
+
+Two times are checked: the *modification time*, and on macOS and Linux the
+*change time*, which the system updates on every write. Some copy tools give the
+copy the original file's modification time, but they can't set the change time.
 
 #### Stage B: Register each file, or set it aside as a duplicate
 
@@ -1174,8 +1240,10 @@ touching its rows.
   `failed` although the video existed.
 - **Failed uploads are tried again** (fixes P4). Before, the only way was to make
   the video again, and the duplicate check blocked that for 24 hours.
-- A file that is still being copied into `input_ppt/` can be picked up half
-  finished (P22).
+- **A file still being copied in is left for the next batch** (fixes P22).
+  Before, a large presentation copied in by hand could be read half written,
+  fail as an invalid file and be moved to `failed/`. Tested: a file that kept
+  growing was left out, while a new file that had finished arriving was kept.
 - **Duplicates are listed in `results`** and counted in `duplicates` (fixes P23).
 - **The YouTube link and the reasons for failures are saved in `jobs.db`**
   (fixes P24 and P39).
@@ -1306,13 +1374,20 @@ anything goes wrong, it raises an error, which its caller handles.
 
    The output folder is only created once the video exists, so a failed run
    doesn't leave an empty folder behind.
-8. **Return** the video's path.
+8. **Delete the work folder.** Its PDF, images, audio and clips aren't needed
+   once the video exists.
+9. **Return** the video's path.
 
 **Notes**
 - `youtube_url` is always `None` here. Uploading happens later, in
   `process_next()`.
-- The work folder is never deleted. Every run leaves its PDF, images, audio and
-  video clips in `work/`, which keeps growing (P25).
+- **The work folder is deleted after success and kept after a failure** (fixes
+  P25). Before, every run left its files in `work/`, which kept growing. After a
+  failure, the folder shows how far the run got: for example, if `slides/` is
+  there but `segments/` is empty, FFmpeg failed. Delete old failed folders by
+  hand when you no longer need them.
+- Work folders from before this fix are still in `work/`. You can delete them.
+  Don't delete `work/process_next.lock` while a batch is running.
 - **An earlier video is never replaced** (fixes P26). Before, the output folder
   was always `output_videos/<name>/`, so a second presentation with the same file
   name, or the same one made again, silently overwrote the first video.
@@ -1773,7 +1848,6 @@ subtitles and a thumbnail.
 
 | Parameter | Meaning |
 |---|---|
-| `pptx_path` | The presentation. Not used inside the function |
 | `scripts` | The text for each slide, from `extract_slide_scripts()` |
 | `slide_images` | The image of each slide, from `render_slides()` |
 | `work` | The run's work folder |
@@ -1890,8 +1964,10 @@ and saves it as `<name>_thumbnail.jpg`.
   early in Stage 3.
 - Every FFmpeg step has a time limit, and its error messages are shown (fixes
   P30 and P31; see 5.12a).
-- Leftover code: the `pptx_path` parameter isn't used, and a commented-out test
-  line, `# raise RuntimeError("TEST: ...")`, is still in the function (P37).
+- Leftover code was removed (fixes P37): an unused `pptx_path` parameter and
+  a commented-out test line. Also removed elsewhere: an unused import,
+  `PackageNotFoundError`, and an unused function in `job_registry.py`,
+  `find_recent_failed_job()`.
 
 **Tested** with real LibreOffice, text-to-speech and FFmpeg, on a test deck
 called `Sam's_Deck.pptx` with bullet points, a table, a group and an empty slide:
@@ -2033,24 +2109,24 @@ refer to it.
 | P5 | An expired YouTube login crashed instead of opening the browser. Now `--auth` signs in again, and upload runs stop with a clear message | `youtube_service()` | Fixed |
 | P6 | The server and n8n never uploaded. Now they do when `"auto_upload"` is `true` in `config.json` (off by default) | `server.py`, `process_next()` | Fixed |
 | P7 | `--input` ignored `--upload` without any warning. It now uploads | `main()` | Fixed |
-| P8 | There is no shortcut script that uploads | `*.sh` | Open |
-| P9 | The `.sh` scripts end with a stray `EOF` line, which prints `EOF: command not found` | `*.sh` | Open |
-| P10 | The `.bat` scripts start with a stray `\` line and use a `.venv` folder instead of `.ytagent` | `*.bat` | Open |
-| P11 | `README.md` calls the server endpoint `/upload-and-publish`, but the code calls it `/upload-and-process` | `README.md` | Open |
+| P8 | There was no shortcut script that uploads. Now `run_and_upload.sh` and `.bat` | `*.sh`, `*.bat` | Fixed |
+| P9 | The `.sh` scripts ended with a stray `EOF` line, which printed `EOF: command not found`. Removed | `*.sh` | Fixed |
+| P10 | The `.bat` scripts started with a stray `\` line and used a `.venv` folder instead of `.ytagent`. Both fixed | `*.bat` | Fixed |
+| P11 | `README.md` called the server endpoint `/upload-and-publish`, but the code calls it `/upload-and-process`. The README was rewritten: it was also out of date on the platform, the privacy default and uploading | `README.md` | Fixed |
 | P12 | The server's `/process-next` always used 2 workers. `process_next()` now reads `max_workers` from `config.json` | `process_next()` | Fixed |
 | P13 | `/upload-and-process` wasn't recorded in `jobs.db` and didn't check for duplicates. It now queues files for a normal batch. (It still reads `input_dir` from `config.json` only when the server starts) | `server.py` | Fixed |
 | P14 | If `youtube_privacy` was missing, videos were uploaded as **public**. Now `private` | `upload_to_youtube()` | Fixed |
 | P15 | `--no-upload` is never checked. Intended: it's the default and documented as an explicit option | `main()` | Fixed (documented) |
 | P16 | When `--input` or `--auth` failed, the error wasn't written to `logs/agent.log`. Now it is, with exit code 1 | `main()` | Fixed |
 | P17 | `config.json` wasn't checked. Unknown settings now give a warning, and wrong values a clear error | `load_config()`, `check_config()` | Fixed |
-| P18 | `logs/agent.log` is never cleared or rotated, so it keeps growing | `setup_logging()` | Open |
-| P19 | The log stores the Google sign-in address and its one-time code (low risk, but don't share the log) | `setup_logging()` | Open |
+| P18 | `logs/agent.log` was never cleared or rotated, so it kept growing. Now a new file at 5 MB, keeping 3 old ones | `setup_logging()` | Fixed |
+| P19 | The log stored the Google sign-in address and its one-time code. No longer logged | `setup_logging()` | Fixed |
 | P20 | Two runs at the same time (for example n8n and a manual run) could break each other: the second moved the first run's files to `duplicates/` | `process_next()`, now `batch_lock()` | Fixed |
 | P21 | An error after the video was made, such as when moving the presentation, marked the job `failed` even though the video existed. Now the job stays `success`, with a warning | `process_next()` | Fixed |
-| P22 | A presentation that is still being copied into `input_ppt/` can be picked up half finished. Fixed for server uploads, which arrive in one step; still open for files copied in by hand | `process_next()` | Partly fixed |
+| P22 | A presentation that was still being copied into `input_ppt/` could be picked up half finished. Now left for the next batch | `process_next()`, `ready_files()` | Fixed |
 | P23 | Duplicates were counted in `total` but not listed in `results`. Now listed, and counted in `duplicates` | `process_next()` | Fixed |
 | P24 | The YouTube link was saved in a text file, but not in `jobs.db`. Now in both, and shown by `/jobs/...` | `process_next()`, `job_registry.py` | Fixed |
-| P25 | The `work/` folder is never cleaned up, so it keeps growing | `process_pptx()` | Open |
+| P25 | The `work/` folder was never cleaned up, so it kept growing. Now a run's folder is deleted after success, kept after failure | `process_pptx()` | Fixed |
 | P26 | A different presentation with the same file name replaced the earlier video without a warning. Now the new video goes in `<name>_2/` and so on | `process_pptx()` | Fixed |
 | P27 | A presentation with a hidden slide always failed with `Slide/image count mismatch` (tested) | `extract_slide_scripts()`, `is_hidden_slide()` | Fixed |
 | P28 | Text in tables and grouped shapes wasn't read when a slide had no notes. Now it is | `extract_slide_scripts()`, `shape_texts()` | Fixed |
@@ -2062,7 +2138,7 @@ refer to it.
 | P34 | There was no pause between slides. Now 0.5 s, set by `slide_pause_seconds` | `build_video()` | Fixed |
 | P35 | A file name containing an apostrophe would break joining the clips. Now escaped, and tested | `build_video()` | Fixed |
 | P36 | Each subtitle showed a whole slide's text at once. Now one per sentence | `subtitle_cues()` | Fixed |
-| P37 | Leftover code: an unused `pptx_path` parameter and a commented-out test line | `build_video()` | Open |
+| P37 | Leftover code: an unused `pptx_path` parameter and a commented-out test line. Removed, with an unused import and function | `build_video()` | Fixed |
 | P38 | The server's `/upload-and-process` didn't use the batch lock, so a batch running at the same time could pick up its file | `server.py` | Fixed |
 | P39 | The reason a job failed wasn't stored in `jobs.db`, so `/jobs/...` could only say `failed`. Now stored and shown | `process_next()`, `job_registry.py` | Fixed |
-| P40 | A video made from a server upload gets the random prefix in its YouTube title, such as "616e96c5 Cybersecurity Hygiene Test", because the title is made from the file name | `upload_to_youtube()` | Open |
+| P40 | A video made from a server upload got the random prefix in its YouTube title, such as "616e96c5 Cybersecurity Hygiene Test". Now the server saves the original name, and the title uses it | `video_title()`, `server.py` | Fixed |

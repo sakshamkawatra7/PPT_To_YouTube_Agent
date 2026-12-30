@@ -12,4 +12,3 @@ echo
 read -r -p "Press Enter to close this window..."
 
 exit "$status"
-EOF

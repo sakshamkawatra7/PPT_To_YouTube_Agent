@@ -103,6 +103,9 @@ def upload_and_process(
         staging_path.replace(failed_dir / stored_name)
         raise HTTPException(status_code=400, detail=str(exc))
 
+    # Remember the name without the prefix, for the YouTube title.
+    job_registry.save_original_name(stored_name, Path(file.filename).name)
+
     # A rename within one folder tree is atomic: the file appears in
     # input_ppt/ complete, never half written.
     staging_path.replace(input_dir / stored_name)
