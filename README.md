@@ -121,9 +121,15 @@ internet.
 
 ## 7. Run automatically with n8n (optional)
 
-1. Start the server.
-2. Start n8n and open http://localhost:5678.
-3. **Workflows → Import from File** → `n8n_workflow.json`, then activate it.
+1. Install n8n once (free, needs Node.js 24 or newer): `npm install -g n8n`.
+2. Start the server.
+3. In another terminal, start n8n with `./start_n8n.sh` (Windows:
+   `start_n8n.bat`), then open http://localhost:5678.
+4. Create a workflow, choose **⋯ → Import from File** → `n8n_workflow.json`,
+   then publish it.
+
+`start_n8n.sh` keeps n8n reachable only from your computer, and lets Safari
+log in over plain `http://localhost`.
 
 Every 10 minutes, n8n asks the server to process anything in `input_ppt/`. n8n
 must run on the same computer: in n8n Cloud, `127.0.0.1` would mean n8n's own

@@ -174,7 +174,7 @@ Run every command from the project folder.
 | Make one video from any file | `.ytagent/bin/python ppt_youtube_agent.py --input "path/to/file.pptx"` | Yes | No |
 | Log in to YouTube | `./authenticate_youtube.sh` | Yes | No |
 | Start the server | `./start_agent.sh` | No, press `Ctrl+C` | Only if `auto_upload` is `true` |
-| Automate with n8n | Import `n8n_workflow.json` into n8n | No | Only if `auto_upload` is `true` |
+| Automate with n8n | `./start_n8n.sh`, then import `n8n_workflow.json` (see 3.4) | No, press `Ctrl+C` | Only if `auto_upload` is `true` |
 
 The shortcut scripts are thin wrappers. Each one goes to the project folder,
 activates `.ytagent` and runs one command:
@@ -185,6 +185,7 @@ activates `.ytagent` and runs one command:
 | `run_and_upload.sh` | `python ppt_youtube_agent.py --process-next --upload` |
 | `authenticate_youtube.sh` | `python ppt_youtube_agent.py --auth`, then waits for Enter |
 | `start_agent.sh` | `python -m uvicorn server:app --host 127.0.0.1 --port 8000` |
+| `start_n8n.sh` | `n8n`, with two settings (see 3.4). It doesn't use `.ytagent` |
 
 On Windows, use the `.bat` file with the same name, such as `run_once.bat`.
 They do the same, using `.ytagent\Scripts\activate`.
@@ -237,11 +238,47 @@ n8n is an automation tool. The included workflow sends `POST /process-next` to
 the server every 10 minutes, so any presentation you drop into `input_ppt/` is
 turned into a video automatically.
 
-1. Start the server: `./start_agent.sh`
-2. Start n8n and open http://localhost:5678
-3. Import `n8n_workflow.json`, then activate the workflow.
+The self-hosted version used here is free. Don't use n8n Cloud: it's paid, and
+it couldn't reach a server on your computer anyway.
+
+**Install it once.** n8n needs Node.js 24 or newer (https://nodejs.org/):
+
+```bash
+npm install -g n8n
+n8n --version
+```
+
+npm prints hundreds of `npm warn` lines while installing. They're normal. Only
+lines starting with `npm error` mean something went wrong.
+
+**Start it.** Keep each of these running in its own terminal tab:
+
+1. The server: `./start_agent.sh`
+2. n8n: `./start_n8n.sh`
+
+Then open http://localhost:5678. Type `localhost`, not `127.0.0.1`. The first
+time, n8n asks you to create an owner account. The account is stored only on
+your computer.
+
+**Import the workflow once.**
+
+1. Click **Create workflow**.
+2. Choose **⋯ → Import from File…** and select `n8n_workflow.json`.
+3. Click **Execute workflow** to test it. Both boxes should get a green tick.
+   Double-click a box to see what it returned.
+4. Click **Publish**. From now on, it runs every 10 minutes.
 
 n8n must run on the same computer as the server.
+
+**What `start_n8n.sh` sets.** Plain `n8n` would work too, but with two
+problems:
+
+| Setting | Why |
+|---|---|
+| `N8N_LISTEN_ADDRESS=127.0.0.1` | By default n8n accepts connections from the whole network, so anyone on the same Wi-Fi could open it. This keeps it to your computer |
+| `N8N_SECURE_COOKIE=false` | By default n8n's login only works over HTTPS. Chrome makes an exception for `localhost`, but Safari doesn't. This allows plain `http://`. It's safe only because of the first setting: the login cookie never leaves your computer |
+
+n8n works only while the computer is awake and both terminals are running.
 
 The batches n8n starts upload to YouTube only if `"auto_upload"` is `true` in
 `config.json` (see 4.2).
